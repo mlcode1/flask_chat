@@ -273,6 +273,62 @@ body {
     padding-right: 4px;
 }
 
+/* 危险工具确认弹窗（tool-confirm-modal）专用样式。
+   参数区用等宽字体 + 可滚动，命令可能很长；顶部用 --danger 强调风险。 */
+.tool-confirm-desc {
+    margin: 0 0 14px;
+    color: var(--text-primary);
+    font-size: 14px;
+    line-height: 1.5;
+}
+
+.tool-confirm-meta {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    margin-bottom: 10px;
+}
+
+.tool-confirm-label {
+    flex: 0 0 auto;
+    min-width: 40px;
+    color: var(--text-secondary);
+    font-size: 13px;
+    line-height: 1.8;
+}
+
+.tool-confirm-meta code {
+    flex: 1 1 auto;
+    font-family: "SFMono-Regular", Consolas, Menlo, monospace;
+    font-size: 13px;
+    color: var(--danger);
+    font-weight: 600;
+    word-break: break-all;
+}
+
+.tool-confirm-meta pre {
+    flex: 1 1 auto;
+    margin: 0;
+    padding: 10px 12px;
+    background: var(--bg-chat);
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+    font-family: "SFMono-Regular", Consolas, Menlo, monospace;
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--text-primary);
+    white-space: pre-wrap;
+    word-break: break-all;
+    max-height: 220px;
+    overflow-y: auto;
+}
+
+.tool-confirm-timeout {
+    margin: 6px 0 0;
+    color: var(--text-secondary);
+    font-size: 12px;
+}
+
 /* MCP 服务器列表项 */
 .mcp-server-item {
     display: flex;

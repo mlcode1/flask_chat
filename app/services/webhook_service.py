@@ -136,24 +136,50 @@ def delete_webhook(conversation_id):
 
 
 def fire_webhook(event, conversation_id):
-    """触发 Webhook（异步）"""
+    """触发 Webhook（异步）
+
+    ⚠️ conversation_id 必须是**对话 ID**，不是消息 ID。
+    调用方（websocket._finish_generation）曾经误传 msg_id —— 那样
+    get_webhook_config(msg_id) 几乎必然查不到配置，webhook 静默失效，
+    且 send_completion_webhook 即使拿到配置也会查错对话、发错内容。
+
+    ⚠️ 不要在后台线程里 create_app()。本函数由 _finish_generation 调用，
+    而它已经运行在 generate_ai_response 的 app context 内，所以直接捕获
+    当前 app 对象传给线程即可。原来的写法每触发一次 webhook 就重建整个
+    Flask 应用（含 DB 引擎、MCP 后台初始化线程、skill 加载），既慢又会
+    累积线程与连接池泄漏。
+    """
     config = get_webhook_config(conversation_id)
     if not config:
         return
-    
+
     if event not in config.get("events", []):
         return
-    
+
+    # 在**当前**线程（有 app context）里取出真实 app 对象，交给后台线程复用 ——
+    # 与 tool_service._execute_with_timeout 同一手法。
+    # 用 _get_current_object() 而非 current_app：后者是代理，离开当前上下文后再用会抛 RuntimeError。
+    from flask import current_app, has_app_context
+    if not has_app_context():
+        # 唯一的调用方 websocket._finish_generation 运行在 generate_ai_response 的
+        # app context 内，所以走到这里说明是编程错误（在上下文外调用了 fire_webhook）。
+        # ⚠️ 这里**故意不** create_app() 兜底：重建整个 Flask 应用（DB 引擎、MCP
+        # 后台初始化线程、skill 加载）正是本次修复要消除的开销与泄漏源。
+        # 宁可记一条 error 跳过，也不要在后台线程里悄悄重建应用。
+        logger.error(
+            "fire_webhook 在无 app context 下被调用，跳过 webhook（event=%s, conversation_id=%s）",
+            event, conversation_id)
+        return
+    app = current_app._get_current_object()
+
     # 异步发送，不阻塞主流程
     def _send():
-        from app import create_app
-        app = create_app()
-        with app.app_context():
-            WebhookService.send_completion_webhook(
-                conversation_id,
-                config["url"],
-                config.get("secret")
-            )
-    
+        try:
+            with app.app_context():
+                WebhookService.send_completion_webhook(
+                    conversation_id, config["url"], config.get("secret"))
+        except Exception as e:
+            logger.error(f"Webhook 后台发送异常: {e}")
+
     thread = threading.Thread(target=_send, daemon=True)
     thread.start()

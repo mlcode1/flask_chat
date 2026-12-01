@@ -1,0 +1,53 @@
+# ⚠️ 最关键的一条：.env 含真实密钥（OPENAI_API_KEY / TAVILY_API_KEY /
+# DATABASE_URL / FLASK_SECRET_KEY）。没有本文件时，Dockerfile 的 `COPY . .`
+# 会把它打进镜像层 —— 即使后来在 Dockerfile 里删掉该文件，密钥仍留在
+# 历史层里，任何能 pull 镜像的人都能 `docker history` / 解包 layer 取回。
+# 容器部署应通过 `-e` / `--env-file` / secret 管理注入环境变量，
+# config.py 的 load_dotenv() 找不到 .env 时会静默跳过、直接读环境变量。
+.env
+.env.*
+!.env.example
+.env.bak*
+
+# 版本控制与 CI
+.git
+.gitignore
+.github/
+
+# Python 产物
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+env/
+
+# 测试（镜像里不需要，且能显著减小体积）
+tests/
+.coverage
+htmlcov/
+
+# 文档与开发辅助
+docs/
+*.md
+scripts/
+.workbuddy/
+.idea/
+.vscode/
+.DS_Store
+
+# 运行时产物（应由 volume 挂载，不该烧进镜像）
+uploads/
+*.log
+*.db
+*.sqlite3
+
+# Docker 自身
+Dockerfile
+docker-compose*.yml
+.dockerignore
+
+# 部署配置本身需要进镜像，故不排除 gunicorn.conf.py

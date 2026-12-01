@@ -200,3 +200,173 @@ def _clear_webhook_configs():
     webhook_service._webhook_configs.clear()
     yield
     webhook_service._webhook_configs.clear()
+
+
+@pytest.fixture
+def sync_webhook_thread(monkeypatch):
+    """让 fire_webhook 的后台线程可被 join，使异步发送变成可断言的同步流程。
+
+    fire_webhook 内部 `threading.Thread(target=_send).start()` 后立即返回，
+    测试若不等线程结束就断言，会读到"还没发送"的中间态而假失败/假通过。
+    这里捕获创建的线程对象并暴露出来，测试调用 fire_webhook 后 join 它。
+    用捕获+join 而非把 Thread 换成同步 runner，是为了不改动全局
+    threading 模块语义（同步 runner 会影响测试期间其它线程）。
+    """
+    import threading as _threading
+
+    started = []
+    real_thread = _threading.Thread
+
+    def _capture(*a, **k):
+        t = real_thread(*a, **k)
+        started.append(t)
+        return t
+
+    monkeypatch.setattr(webhook_service.threading, "Thread", _capture)
+
+    class _Handle:
+        def join_all(self, timeout=5):
+            for t in started:
+                t.join(timeout=timeout)
+            return started
+
+    return _Handle()
+
+
+class TestFireWebhookTargeting:
+    """fire_webhook 必须用**对话 ID**查配置，不是消息 ID。
+
+    修复前 websocket._finish_generation 调用
+    `fire_webhook('conversation.completed', msg_id)` —— 传的是消息 ID。
+    而 webhook 是按 conversation_id 注册的，用 msg_id 几乎必然查不到配置，
+    webhook 静默失效；即便侥幸撞上（msg_id == 某 conv_id），也会发错对话的内容。
+    """
+
+    def test_fires_for_matching_conversation_id(self, app, db, monkeypatch,
+                                                sync_webhook_thread):
+        """用注册时的 conversation_id 调用 → 应当真正发送。"""
+        webhook_service.register_webhook(42, PUBLIC_URL, events=["conversation.completed"])
+
+        sent = []
+        monkeypatch.setattr(
+            webhook_service.WebhookService, "send_completion_webhook",
+            staticmethod(lambda conv_id, url, secret=None: sent.append((conv_id, url)) or True),
+        )
+        with app.app_context():
+            webhook_service.fire_webhook("conversation.completed", 42)
+        sync_webhook_thread.join_all()
+
+        assert sent == [(42, PUBLIC_URL)], f"应以对话 ID 42 发送一次，实际 {sent}"
+
+    def test_does_not_fire_for_unrelated_id(self, app, db, monkeypatch,
+                                            sync_webhook_thread):
+        """用一个没注册配置的 ID（模拟误传的 msg_id）→ 不应发送。
+
+        这正是旧 bug 的行为：传 msg_id 时配置查不到，webhook 静默不发。
+        """
+        webhook_service.register_webhook(42, PUBLIC_URL, events=["conversation.completed"])
+
+        sent = []
+        monkeypatch.setattr(
+            webhook_service.WebhookService, "send_completion_webhook",
+            staticmethod(lambda conv_id, url, secret=None: sent.append((conv_id, url)) or True),
+        )
+        with app.app_context():
+            webhook_service.fire_webhook("conversation.completed", 999999)  # 不存在的 id
+        sync_webhook_thread.join_all()
+
+        assert sent == [], f"未注册配置的 id 不应触发发送，实际 {sent}"
+
+    def test_skips_when_event_not_subscribed(self, app, db, monkeypatch,
+                                             sync_webhook_thread):
+        """对话注册了但没订阅这个事件 → 不发送。"""
+        webhook_service.register_webhook(7, PUBLIC_URL, events=["conversation.completed"])
+
+        sent = []
+        monkeypatch.setattr(
+            webhook_service.WebhookService, "send_completion_webhook",
+            staticmethod(lambda conv_id, url, secret=None: sent.append(conv_id) or True),
+        )
+        with app.app_context():
+            webhook_service.fire_webhook("conversation.failed", 7)  # 未订阅的事件
+        sync_webhook_thread.join_all()
+
+        assert sent == []
+
+
+class TestFireWebhookAppReuse:
+    """fire_webhook 的后台线程应复用当前 app，而非每次 create_app()。
+
+    修复前 _send() 里 `from app import create_app; app = create_app()` ——
+    每触发一次 webhook 就重建整个 Flask 应用（DB 引擎、MCP 后台初始化线程、
+    skill 加载），既慢又累积线程/连接池泄漏。而调用方 _finish_generation
+    本就运行在 generate_ai_response 的 app context 内，直接捕获复用即可。
+    """
+
+    def test_reuses_current_app_when_context_present(self, app, db, monkeypatch,
+                                                     sync_webhook_thread):
+        """有 app context 时复用当前 app，绝不 create_app()。"""
+        webhook_service.register_webhook(42, PUBLIC_URL, events=["conversation.completed"])
+
+        import app as app_module
+        create_calls = []
+        monkeypatch.setattr(
+            app_module, "create_app",
+            lambda *a, **k: create_calls.append(1),
+        )
+
+        captured = {}
+
+        def fake_send(conv_id, url, secret=None):
+            from flask import current_app, has_app_context
+            captured["has_ctx"] = has_app_context()
+            if has_app_context():
+                captured["app"] = current_app._get_current_object()
+            return True
+
+        monkeypatch.setattr(
+            webhook_service.WebhookService, "send_completion_webhook",
+            staticmethod(fake_send),
+        )
+
+        real_app = app
+        with app.app_context():
+            webhook_service.fire_webhook("conversation.completed", 42)
+        sync_webhook_thread.join_all()
+
+        assert create_calls == [], "有 app context 时不应再 create_app()"
+        assert captured.get("has_ctx") is True, "后台线程内应有 app context"
+        assert captured.get("app") is real_app, "应复用当前 app 对象"
+
+    def test_skips_without_context_and_does_not_create_app(
+        self, monkeypatch, sync_webhook_thread
+    ):
+        """无 app context 时：记 error 跳过，**不** create_app、**不**发送。
+
+        ⚠️ 本用例刻意不用 app / db fixture —— 它们会用 `with app.app_context()`
+        包裹整个测试体，那样就测不到"无上下文"分支了。register_webhook 只写
+        模块级 dict，fire_webhook 的无上下文分支在发送前就 return，都不需要 db。
+        """
+        from flask import has_app_context
+        assert not has_app_context(), "前置条件：此用例必须运行在无 app context 下"
+
+        webhook_service.register_webhook(42, PUBLIC_URL, events=["conversation.completed"])
+
+        import app as app_module
+        create_calls = []
+        monkeypatch.setattr(
+            app_module, "create_app", lambda *a, **k: create_calls.append(1))
+
+        sent = []
+        monkeypatch.setattr(
+            webhook_service.WebhookService, "send_completion_webhook",
+            staticmethod(lambda *a, **k: sent.append(1) or True),
+        )
+
+        webhook_service.fire_webhook("conversation.completed", 42)
+        sync_webhook_thread.join_all()
+
+        assert create_calls == [], "无 context 时绝不能 create_app（那正是要消除的开销）"
+        assert sent == [], "无 context 时应跳过发送"
+
+

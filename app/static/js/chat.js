@@ -235,6 +235,17 @@
             renderToolCalls(currentBubble, toolCalls);
             scrollToBottom();
         });
+
+        // 危险工具调用需要用户确认
+        socket.on('tool_confirm_request', (data) => {
+            showToolConfirm(data);
+        });
+
+        // 服务端回告确认已失效（超时被清理 / 归属校验失败）
+        socket.on('tool_confirm_error', (data) => {
+            closeToolConfirm();
+            showToast((data && data.error) || '该确认请求已失效', 'error');
+        });
         
         // 最终渲染：内容 + 工具调用 + 验证 + 反馈按钮
         function finalizeBubble(data) {
@@ -2344,6 +2355,146 @@
         });
     }
 
+    // ==================== 危险工具确认弹窗 ====================
+    //
+    // ⚠️ 必须自己做倒计时关闭：服务端等待超时后只是按"拒绝"继续往下走，
+    //    **不会**再发 tool_confirm_error。前端若不自关，弹窗会永久挂着，
+    //    用户以为卡死。所以这里用 data.timeout 起一个倒计时，到点自动关闭。
+    //
+    // ⚠️ 所有动态内容一律用 textContent 赋值，不用 innerHTML：
+    //    项目自带的 escapeHtml 基于 textContent→innerHTML，**不转义引号**，
+    //    而工具参数完全可能含引号/尖括号（模型生成的命令字符串）。
+    //    textContent 从根本上杜绝注入，也免去转义遗漏。
+    let toolConfirmQueue = [];        // 等待展示的确认请求
+    let toolConfirmCurrent = null;    // 当前正在展示的 {confirm_id, timer}
+    const toolConfirmModal = document.getElementById('tool-confirm-modal');
+
+    function showToolConfirm(data) {
+        if (!data || !data.confirm_id) return;
+        // 串行排队：ai_service 的工具循环是逐个 await 确认的，正常只有一个在等，
+        // 但排队可以兜住异常情况（如上一轮弹窗未关就来了新请求）。
+        toolConfirmQueue.push(data);
+        if (!toolConfirmCurrent) {
+            renderNextToolConfirm();
+        }
+    }
+
+    function renderNextToolConfirm() {
+        const data = toolConfirmQueue.shift();
+        if (!data) {
+            toolConfirmCurrent = null;
+            return;
+        }
+
+        const nameEl = document.getElementById('tool-confirm-name');
+        const argsEl = document.getElementById('tool-confirm-args');
+        const descEl = document.getElementById('tool-confirm-desc');
+        const timeoutEl = document.getElementById('tool-confirm-timeout');
+        const allowBtn = document.getElementById('tool-confirm-allow');
+        const denyBtn = document.getElementById('tool-confirm-deny');
+        if (!nameEl || !argsEl || !allowBtn || !denyBtn) {
+            // DOM 缺失时不能静默吞掉确认请求 —— 直接按拒绝回传，
+            // 让服务端立刻继续，而不是干等 60 秒超时。
+            socket.emit('tool_confirm_response', {
+                confirm_id: data.confirm_id, approved: false
+            });
+            return;
+        }
+
+        descEl.textContent = data.description || '该操作可能有风险，请确认是否允许执行。';
+        nameEl.textContent = data.tool_name || '(未知工具)';
+
+        // 参数美化：arguments 是 JSON 字符串，能解析就格式化，否则原样展示
+        let argsText = data.arguments || '(无参数)';
+        if (typeof argsText === 'string') {
+            try {
+                argsText = JSON.stringify(JSON.parse(argsText), null, 2);
+            } catch (e) {
+                /* 非合法 JSON，保留原字符串 */
+            }
+        } else {
+            try { argsText = JSON.stringify(argsText, null, 2); } catch (e) { /* 保持原样 */ }
+        }
+        argsEl.textContent = argsText;
+
+        const totalSeconds = Number(data.timeout) > 0 ? Number(data.timeout) : 60;
+        let remaining = totalSeconds;
+        const paintTimeout = () => {
+            timeoutEl.textContent = `${remaining} 秒后未操作将自动拒绝`;
+        };
+        paintTimeout();
+
+        const respond = (approved) => {
+            if (toolConfirmCurrent) {
+                // 解绑 + 清定时器都交给 cleanup，避免这里与 closeToolConfirm 各写一遍
+                toolConfirmCurrent.cleanup();
+            }
+            socket.emit('tool_confirm_response', {
+                confirm_id: data.confirm_id,
+                approved: approved
+            });
+            // 队列里还有就接着弹（cleanup 已把 toolConfirmCurrent 置空）
+            if (toolConfirmQueue.length > 0) {
+                renderNextToolConfirm();
+            }
+        };
+        const handleAllow = () => respond(true);
+        const handleDeny = () => respond(false);
+
+        allowBtn.addEventListener('click', handleAllow);
+        denyBtn.addEventListener('click', handleDeny);
+
+        toolConfirmModal.style.display = 'flex';
+
+        // ⚠️ timer 必须用 let 提前声明。若写成后面的 `const timer = setInterval(...)`，
+        //    cleanup 就处于 TDZ 中：一旦在赋值前被调用会抛
+        //    ReferenceError: Cannot access 'timer' before initialization（已实测确认）。
+        //    当前代码路径是同步的、不会触发，但这是脆弱的隐式依赖 ——
+        //    将来谁在这中间插入 await/提前 return 就会炸。
+        //    提前声明后，最坏情况只是 clearInterval(undefined)（无害空操作）。
+        let timer = null;
+
+        const cleanup = () => {
+            clearInterval(timer);
+            allowBtn.removeEventListener('click', handleAllow);
+            denyBtn.removeEventListener('click', handleDeny);
+            toolConfirmModal.style.display = 'none';
+            toolConfirmCurrent = null;
+        };
+
+        // ⚠️ cleanup 必须挂进 toolConfirmCurrent，否则 closeToolConfirm（服务端告知
+        //    失效时调用）只隐藏弹窗却解不掉监听器 —— 下次弹窗会再叠一对，
+        //    点一次"允许"会同时触发陈旧闭包：应答一个已失效的 confirm_id，
+        //    还会误清掉新弹窗的定时器。
+        toolConfirmCurrent = {
+            confirm_id: data.confirm_id,
+            cleanup: cleanup,
+            timer: null
+        };
+
+        timer = setInterval(() => {
+            remaining -= 1;
+            if (remaining <= 0) {
+                // 到点自动拒绝（与服务端超时按拒绝处理的行为一致）
+                respond(false);
+                return;
+            }
+            paintTimeout();
+        }, 1000);
+        toolConfirmCurrent.timer = timer;
+    }
+
+    function closeToolConfirm() {
+        // 服务端主动告知失效：解绑并关掉当前弹窗，清空队列，避免继续应答无效 id
+        if (toolConfirmCurrent) {
+            toolConfirmCurrent.cleanup();
+        }
+        toolConfirmQueue = [];
+        if (toolConfirmModal) {
+            toolConfirmModal.style.display = 'none';
+        }
+    }
+
     // 索引模式选择弹窗函数
     function showIndexModeConfirm(isPending) {
         return new Promise((resolve) => {
@@ -3259,5 +3410,8 @@
     window.triggerIndex = triggerIndex;
     window.deleteRepo = deleteRepo;
     window.cancelIndex = cancelIndex;
+    // 危险工具确认弹窗：暴露以便在浏览器控制台/自动化里手动触发验证
+    window.showToolConfirm = showToolConfirm;
+    window.closeToolConfirm = closeToolConfirm;
 
 })();

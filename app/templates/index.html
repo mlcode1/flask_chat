@@ -174,6 +174,29 @@
             </div>
         </div>
 
+        <!-- 危险工具调用确认弹窗 -->
+        <div id="tool-confirm-modal" class="modal-overlay" style="display:none;">
+            <div class="modal-box modal-wide">
+                <div class="modal-title">⚠️ 需要你的确认</div>
+                <div class="modal-body">
+                    <p class="tool-confirm-desc" id="tool-confirm-desc"></p>
+                    <div class="tool-confirm-meta">
+                        <span class="tool-confirm-label">工具</span>
+                        <code id="tool-confirm-name"></code>
+                    </div>
+                    <div class="tool-confirm-meta">
+                        <span class="tool-confirm-label">参数</span>
+                        <pre id="tool-confirm-args"></pre>
+                    </div>
+                    <p class="tool-confirm-timeout" id="tool-confirm-timeout"></p>
+                </div>
+                <div class="modal-actions">
+                    <button class="modal-btn modal-cancel" id="tool-confirm-deny">拒绝</button>
+                    <button class="modal-btn modal-confirm" id="tool-confirm-allow">允许执行</button>
+                </div>
+            </div>
+        </div>
+
         <!-- 索引模式选择弹窗 -->
         <div id="index-mode-modal" class="modal-overlay" style="display:none;">
             <div class="modal-box">

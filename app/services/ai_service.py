@@ -18,6 +18,60 @@ _pending_tool_confirmations = {}
 # 工具调用最大轮次，防止模型陷入工具调用死循环
 MAX_TOOL_ROUNDS = 10
 
+# 等待用户确认危险工具的最长时间（秒）。超时按"拒绝"处理（fail-safe）。
+#
+# 抽成模块常量而非硬编码的三个理由：
+#   1. websocket.handle_tool_confirm_response 的文档要引用它；
+#   2. 前端需要据此提示用户"多久不操作会自动取消"；
+#   3. 测试可以 monkeypatch 成 1~2 秒，否则每个超时用例都要干等 60 秒。
+CONFIRM_TIMEOUT_SECONDS = 60
+
+
+def resolve_tool_confirmation(confirm_id, approved, user_id=None):
+    """由 WebSocket handler 调用，把用户的确认结果送回正在等待的工具调用。
+
+    返回 True 表示成功唤醒了一个待确认项；False 表示未匹配（id 不存在/已过期/越权）。
+
+    ⚠️ 三个设计要点：
+
+    1. **绝不能在这里 pop 掉记录**。stream_response 的流程是
+       `confirm_event.wait()` 返回后再 `_pending_tool_confirmations.pop(confirm_id)`，
+       并从 pop 出来的数据里读 `approved`。如果这里先 pop，主循环拿到的就是 None，
+       用户明明点了"允许"却仍会被判为拒绝 —— 这是最容易写错的一处。
+       所以这里只**原地改** approved 字段，再 set 事件。
+
+    2. **必须先写 approved 再 set 事件**。顺序反了会有竞态：
+       主循环可能在 approved 还没写入时就被唤醒并读取，看到 False。
+
+    3. **校验 user_id 归属**。confirm_id 形如 `{conv_id}_{tool_call_id}`，可猜测。
+       不校验的话，用户 A 提交 B 的 confirm_id 就能批准 B 正在等待的危险操作。
+       user_id 为 None（匿名连接）时一律拒绝，因为 pending 记录里存的是真实 user_id，
+       匿名者不可能匹配上，显式拒绝比依赖不匹配更清楚。
+    """
+    entry = _pending_tool_confirmations.get(confirm_id)
+    if entry is None:
+        logger.warning("收到无效的确认响应: confirm_id=%s（不存在或已过期）", confirm_id)
+        return False
+
+    if user_id is None:
+        logger.warning("匿名连接试图确认危险操作: confirm_id=%s", confirm_id)
+        return False
+
+    if entry.get("user_id") != user_id:
+        logger.error(
+            "确认归属校验失败（疑似越权）: confirm_id=%s, 发起者=%s, 尝试者=%s",
+            confirm_id, entry.get("user_id"), user_id,
+        )
+        return False
+
+    entry["approved"] = bool(approved)
+    entry["event"].set()
+    logger.info(
+        "危险工具确认已解析: confirm_id=%s, tool=%s, approved=%s",
+        confirm_id, entry.get("tool_name"), entry["approved"],
+    )
+    return True
+
 
 class AIService:
 
@@ -215,7 +269,12 @@ class AIService:
                         "event": confirm_event,
                         "approved": False,
                         "tool_name": tool_name,
-                        "tool_args": tool_args
+                        "tool_args": tool_args,
+                        # ⚠️ 必须记录发起者，解析确认时校验归属。
+                        # confirm_id 是 `{conv_id}_{tool_call_id}` 这种可猜测格式，
+                        # 不校验归属的话，用户 A 提交 B 的 confirm_id 就能批准
+                        # B 正在等待确认的危险操作（水平越权）。
+                        "user_id": user_id,
                     }
                     
                     # 通知前端需要确认
@@ -226,8 +285,8 @@ class AIService:
                         "arguments": tool_args
                     })
                     
-                    # 等待用户确认（最多60秒）
-                    confirmed = confirm_event.wait(timeout=60)
+                    # 等待用户确认；超时按"拒绝"处理（fail-safe）
+                    confirmed = confirm_event.wait(timeout=CONFIRM_TIMEOUT_SECONDS)
                     
                     # 中断检查：等待确认期间用户可能点了中断
                     if stop_event and stop_event.is_set():

