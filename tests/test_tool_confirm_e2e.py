@@ -206,7 +206,7 @@ class TestRealSocketRoundTrip:
         def spy(confirm_id, approved, user_id=None):
             # ⚠️ 必须**先 append 再调 real_resolve**。
             # real_resolve 内部会 set event 唤醒主循环，若顺序颠倒，主线程可能在
-            # append 完成前就跑到断言处读到空列表（实测踩过：calls=[] 但功能正常）。
+            # append 完成前就跑到断言处读到空列表。
             resolve_calls.append({"approved": approved})
             rv = real_resolve(confirm_id, approved, user_id=user_id)
             resolve_calls[-1]["rv"] = rv

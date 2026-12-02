@@ -1040,7 +1040,8 @@ class TestSsrfGuard:
         reached = {"value": False}
 
         @asynccontextmanager
-        async def fake_sse_client(url, headers=None, timeout=None, sse_read_timeout=None):
+        async def fake_sse_client(url, headers=None, timeout=None, sse_read_timeout=None,
+                                  httpx_client_factory=None):
             reached["value"] = True
             raise RuntimeError("已越过 SSRF 复检，进入真实连接阶段（测试到此为止）")
             yield  # pragma: no cover  —— 永不执行，仅为满足 async CM 协议
@@ -1086,8 +1087,8 @@ class TestConnectTimeout:
       1. connect() 超时后只 return False，**不取消** connect_task。
          _connect_stdio 内部是 `async with stdio_client(...)`，该上下文持有
          npx/uvx 拉起的子进程；任务不取消 → 子进程变孤儿，反复重连会累积僵尸进程。
-      2. _connect_sse 调 sse_client 时未传 timeout，落回 mcp 默认的 **5s**
-         （已用 inspect.signature 实测确认），远端服务冷启动极易超时，
+      2. _connect_sse 调 sse_client 时未传 timeout，落回 mcp 默认的 **5s**，
+         远端服务冷启动极易超时，
          且异常被 anyio 包成 ExceptionGroup，日志里看不出是超时。
     """
 
@@ -1157,10 +1158,11 @@ class TestConnectTimeout:
         captured = {}
 
         @asynccontextmanager
-        async def fake_sse_client(url, headers=None, timeout=None, sse_read_timeout=None):
+        async def fake_sse_client(url, headers=None, timeout=None, sse_read_timeout=None,
+                                  httpx_client_factory=None):
             captured.update(
                 url=url, timeout=timeout, sse_read_timeout=sse_read_timeout,
-                headers=headers,
+                headers=headers, httpx_client_factory=httpx_client_factory,
             )
             raise RuntimeError("已拿到参数，测试到此为止")
             yield  # pragma: no cover
@@ -1182,6 +1184,13 @@ class TestConnectTimeout:
         assert captured["sse_read_timeout"] == client_manager.SSE_READ_TIMEOUT_SECONDS
         # 回归防护：绝不能把 HTTP 超时误设成 5s
         assert captured["timeout"] > 5.0
+        # 回归防护：sse_client 必须收到 certifi 版 httpx_client_factory。
+        # 缺了它，https 的 sse 端点在 eventlet monkey_patch 下会触发
+        # truststore 的 verify_mode 无限递归（RecursionError），被包成
+        # ExceptionGroup("unhandled errors in a TaskGroup")，日志看不出是 SSL 问题。
+        assert captured["httpx_client_factory"] is client_manager._build_mcp_http_client, (
+            "sse_client 未收到 certifi factory，monkey_patch 下 https 连接会 RecursionError"
+        )
 
     def test_configure_mcp_timeouts_partial_update(self):
         """注入函数：传 None 的参数必须保持原值，不能被清零。"""

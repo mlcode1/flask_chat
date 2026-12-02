@@ -11,7 +11,8 @@ MCP 服务器配置持久化服务
   user_id = N     → 仅用户 N 可用（定制服务器）
 
 ⚠️ 安全：stdio transport 会 spawn 任意本地进程（等价 RCE），
-   因此只有管理员能添加 stdio 服务器。用户自助定制默认仅允许 sse。
+   因此只有管理员能添加 stdio 服务器。用户自助定制默认仅允许
+   远程传输（sse / streamableHttp，二者都受 SSRF 校验约束）。
    通过 MCP_ALLOW_USER_CUSTOM 开关控制是否开放用户自助。
 """
 import logging

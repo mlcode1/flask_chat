@@ -226,6 +226,17 @@ from app.models import MCPServer
 # 服务器名会成为工具名前缀（{server}__{tool}），必须限制字符集
 _SERVER_NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$')
 
+# 允许配置的 MCP transport。
+#
+# ⚠️ 这里必须是**归一化后的小写形式**：add/update 两个接口都会先对入参做
+#    `.strip().lower()` 再比对，所以远程服务文档里的驼峰 `streamableHttp`
+#    到这里已经变成 `streamablehttp`。若按驼峰字面值比对，用户照着文档填
+#    就会被 400 拒掉。client_manager 侧的分发同样做了归一化，两端才一致。
+#
+# streamableHttp 与 sse 的安全等级相同（都是远程 HTTPS，受 SSRF 校验约束），
+# 所以允许普通用户自助添加；stdio 会 spawn 本地进程（等价 RCE），仍仅限管理员。
+SUPPORTED_TRANSPORTS = ('stdio', 'sse', 'streamablehttp')
+
 
 def _require_mcp_enabled():
     """MCP 未启用时返回统一错误响应，否则返回 None。"""
@@ -273,7 +284,7 @@ def _check_add_permission(user, transport):
 
     if transport == 'stdio':
         return ('stdio 类型会在服务器上启动本地进程，仅管理员可添加。'
-                '如需接入远程服务请使用 sse 类型')
+                '如需接入远程服务请使用 sse 或 streamableHttp 类型')
 
     if not current_app.config.get('MCP_ALLOW_USER_CUSTOM', False):
         return '当前部署未开放用户自助添加 MCP 服务器，请联系管理员'
@@ -434,10 +445,11 @@ def add_mcp_server():
     if name_err:
         return jsonify({'success': False, 'error': name_err}), 400
 
-    if transport not in ('stdio', 'sse'):
+    if transport not in SUPPORTED_TRANSPORTS:
         return jsonify({
             'success': False,
-            'error': f"不支持的 transport: '{transport}'，只能是 stdio 或 sse"
+            'error': (f"不支持的 transport: '{transport}'，"
+                      f"只能是 {' / '.join(SUPPORTED_TRANSPORTS)}")
         }), 400
 
     # 必填字段校验
@@ -445,8 +457,12 @@ def add_mcp_server():
         if not data.get('command'):
             return jsonify({'success': False, 'error': 'stdio 类型必须提供 command'}), 400
     else:
+        # sse 与 streamableHttp 都走远程 URL，校验规则一致
         if not data.get('url'):
-            return jsonify({'success': False, 'error': 'sse 类型必须提供 url'}), 400
+            return jsonify({
+                'success': False,
+                'error': f'{transport} 类型必须提供 url'
+            }), 400
         # SSRF 校验：url 由**服务端**发起请求，必须确认目标不是内网/元数据地址。
         # 管理员豁免 —— 管理员本就能添加 stdio（等价 RCE），SSRF 对其不构成
         # 额外权限；强制校验只会让管理员连内网服务时被迫去改白名单，无安全收益。
@@ -710,10 +726,11 @@ def update_mcp_server(server_name):
     is_admin = bool(user and user.is_admin)
 
     new_transport = (data.get('transport') or server.transport).strip().lower()
-    if new_transport not in ('stdio', 'sse'):
+    if new_transport not in SUPPORTED_TRANSPORTS:
         return jsonify({
             'success': False,
-            'error': f"不支持的 transport: '{new_transport}'"
+            'error': (f"不支持的 transport: '{new_transport}'，"
+                      f"只能是 {' / '.join(SUPPORTED_TRANSPORTS)}")
         }), 400
 
     # 提权防护：非管理员不得把服务器改成 stdio

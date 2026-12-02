@@ -76,12 +76,12 @@ def _classify_ip(ip: "ipaddress.IPv4Address | ipaddress.IPv6Address") -> str | N
         return "保留地址"
 
     # 最终兜底：只放行「全球可路由」地址。
-    # ⚠️ 这一条不是冗余 —— 实测 Python 3.14 的 ipaddress 对以下地址
+    # ⚠️ 这一条不是冗余 —— Python 3.14 的 ipaddress 对以下地址
     #    is_private / is_reserved 均为 False，只有 is_global 是 False：
     #      100.64.0.1（RFC 6598 CGNAT，运营商内网，SSRF 常用目标）
     #    若只靠前面几个 is_* 判断，这些地址会被放行。
-    #    已验证 8.8.8.8 / 1.1.1.1 / api.github.com / pypi.org（含 IPv6）
-    #    的 is_global 均为 True，不会误伤正常公网服务。
+    #    正常公网服务（如公共 DNS、api.github.com、pypi.org，含 IPv6）的
+    #    is_global 均为 True，不会被这条误伤。
     if not ip.is_global:
         return "非全球可路由地址（如 100.64/10 CGNAT 运营商内网）"
 

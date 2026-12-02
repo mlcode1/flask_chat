@@ -4,7 +4,6 @@ from dotenv import load_dotenv
 
 # ssrf_guard 只依赖标准库（ipaddress/logging/socket/urlparse），
 # 且 app/services/__init__.py 为空，故此导入不会造成循环依赖。
-# 已实测验证：from app.config import Config 可正常导入。
 from app.services.ssrf_guard import parse_allowed_hosts
 
 load_dotenv()
@@ -51,20 +50,19 @@ class Config:
     CODE_EXEC_TIMEOUT = int(os.getenv("CODE_EXEC_TIMEOUT", "10"))
 
     # ===== 沙箱（execute_code / run_shell 的进程内降权隔离）=====
-    # 详见 app/services/sandbox.py 的模块 docstring，含每项手段的 macOS 实测结论。
+    # 详见 app/services/sandbox.py 的模块 docstring，含每项手段的原理与平台限制。
     #
-    # 为什么必须有：修复前 _exec_code 继承完整 os.environ，实测
-    # `import os; os.environ['OPENAI_API_KEY']` 能直接读出密钥
-    # （OPENAI_API_KEY/TAVILY_API_KEY/DATABASE_URL/FLASK_SECRET_KEY 全部可读），
-    # 而 "os.environ" 根本不在旧的 forbidden 子串黑名单里。
+    # 为什么必须有：若子进程继承完整 os.environ，`import os; os.environ[...]`
+    # 就能直接读出 OPENAI_API_KEY / DATABASE_URL / FLASK_SECRET_KEY 等密钥，
+    # 而 "os.environ" 根本不在旧的 forbidden 子串黑名单里，黑名单挡不住。
     SANDBOX_ENABLED = os.getenv("SANDBOX_ENABLED", "true").lower() == "true"
-    # CPU 时间上限（秒）。实测 macOS 上 ulimit -t 有效：死循环 2s 后被 SIGXCPU 杀死。
-    # 这是 subprocess timeout 之外唯一能治 CPU 密集的手段 —— timeout 只是"不等了"，
-    # 线程/进程仍在跑（见 _execute_with_timeout 的 shutdown(wait=False)）。
+    # CPU 时间上限（秒）。由内核按 CPU 时间记账并发 SIGXCPU，
+    # 这是 subprocess 墙钟 timeout 之外唯一能治 CPU 密集的手段 —— timeout 只是
+    # "不再等"，线程/进程仍在跑（见 _execute_with_timeout 的 shutdown(wait=False)）。
     SANDBOX_CPU_SECONDS = int(os.getenv("SANDBOX_CPU_SECONDS", "10"))
-    # 单文件写入上限（KB），默认 20MB。实测 ulimit -f 有效：写 10MB 触发 Errno 27。
+    # 单文件写入上限（KB），默认 20MB，防写爆磁盘。
     SANDBOX_FSIZE_KB = int(os.getenv("SANDBOX_FSIZE_KB", str(20 * 1024)))
-    # 可同时打开的 fd 数。实测 ulimit -n 有效：开 100 个 fd 触发 Errno 24。
+    # 可同时打开的 fd 数，防句柄耗尽。
     SANDBOX_NOFILE = int(os.getenv("SANDBOX_NOFILE", "256"))
     # 墙钟超时（秒）。与 CPU 上限互补：CPU 限不住网络等待这类阻塞。
     SANDBOX_TIMEOUT = float(os.getenv("SANDBOX_TIMEOUT", "30"))

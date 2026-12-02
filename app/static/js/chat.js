@@ -2448,7 +2448,7 @@
 
         // ⚠️ timer 必须用 let 提前声明。若写成后面的 `const timer = setInterval(...)`，
         //    cleanup 就处于 TDZ 中：一旦在赋值前被调用会抛
-        //    ReferenceError: Cannot access 'timer' before initialization（已实测确认）。
+        //    ReferenceError: Cannot access 'timer' before initialization。
         //    当前代码路径是同步的、不会触发，但这是脆弱的隐式依赖 ——
         //    将来谁在这中间插入 await/提前 return 就会炸。
         //    提前声明后，最坏情况只是 clearInterval(undefined)（无害空操作）。

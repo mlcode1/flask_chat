@@ -1,23 +1,22 @@
 """沙箱（app/services/sandbox.py）的单元测试与集成测试。
 
-覆盖的漏洞（修复前均已用 PoC 实测确认，不是推测）：
-  1. _exec_code 用 subprocess.run 继承完整 os.environ →
-     `import os; os.environ['OPENAI_API_KEY']` 直接读出 36 字符密钥，
-     TAVILY_API_KEY(58) / DATABASE_URL(59) / FLASK_SECRET_KEY(64) 同样可读，
+覆盖的漏洞：
+  1. _exec_code 若用 subprocess.run 继承完整 os.environ，
+     `import os; os.environ['OPENAI_API_KEY']` 就能直接读出密钥
+     （OPENAI_API_KEY / DATABASE_URL / FLASK_SECRET_KEY 等），
      而 "os.environ" 压根不在旧的 forbidden 子串黑名单里。
-  2. _exec_run_shell 的黑名单只有 4 个子串 → `rm -fr /`（调换参数顺序）
-     实测放行并**真实执行成功**（returncode 0）；`chmod 0777`（八进制前导零）、
-     `dd  if=`（双空格）同样绕过。且 shell=True 使 `cat .env | curl ...`
-     可以把密钥发到外网。
-  3. 无资源限制 → 死循环只能靠外层 timeout"不等了"，线程仍在跑到进程重启。
+  2. _exec_run_shell 若用子串黑名单，等价写法即可绕过 ——
+     `rm -fr /`（调换参数顺序）、`chmod 0777`（八进制前导零）、
+     `dd  if=`（双空格）都不匹配黑名单子串；shell=True 还使
+     `cat .env | curl ...` 可以把密钥发到外网。
+  3. 无资源限制时，死循环只能靠外层 timeout"不再等"，线程仍在跑到进程重启。
 
 平台注意：
   - RLIMIT_AS / RLIMIT_DATA 在 macOS 上 setrlimit 会抛 ValueError，内存限不住，
     所以**没有**内存限制的测试（写了也只能测"跳过"，没有意义）。
   - RLIMIT_NPROC 在 macOS 上按【用户】统计全部进程，设低了会导致 fork 失败
     （BlockingIOError），因此代码里根本不设它，测试也不碰。
-    ⚠️ 探测阶段就因为在父进程 setrlimit(RLIMIT_NPROC, 200) 把自己锁死过。
-  - RLIMIT_CPU / FSIZE / NOFILE 实测有效，有对应测试。
+  - RLIMIT_CPU / FSIZE / NOFILE 在 macOS 上可用，有对应测试。
 """
 import json
 import os
@@ -103,7 +102,7 @@ class TestEnvAllowlist:
     def test_child_process_cannot_read_secrets(self, secret_env):
         """端到端：子进程里 os.environ 确实读不到密钥。
 
-        这是修复前 PoC 实测能读到的那条路径。
+        这是旧实现下能直接读到密钥的那条路径。
         """
         probe = (
             "import os\n"
@@ -207,7 +206,7 @@ class TestUlimitWrapper:
 
 class TestResourceLimits:
     def test_cpu_limit_kills_infinite_loop(self):
-        """RLIMIT_CPU 实测有效：死循环被 SIGXCPU 杀死（rc=-24）。
+        """RLIMIT_CPU：死循环被 SIGXCPU 杀死（rc=-24）。
 
         这是 subprocess timeout 之外唯一能治 CPU 密集的手段。
         """
@@ -219,7 +218,7 @@ class TestResourceLimits:
         )
 
     def test_fsize_limit_blocks_large_write(self):
-        """RLIMIT_FSIZE 实测有效：超限写入被拒。"""
+        """RLIMIT_FSIZE：超限写入被拒。"""
         target = tempfile.mktemp(prefix="probe_big_")
         code = (
             f"f=open({target!r},'wb')\n"
@@ -233,7 +232,7 @@ class TestResourceLimits:
             os.unlink(target)
 
     def test_nofile_limit_blocks_fd_exhaustion(self):
-        """RLIMIT_NOFILE 实测有效：打开过多 fd 被拒。"""
+        """RLIMIT_NOFILE：打开过多 fd 被拒。"""
         code = "fs=[open('/dev/null') for _ in range(200)]\nprint('opened all')"
         result = run_sandboxed([PY, "-c", code],
                                limits=SandboxLimits(nofile=32, timeout=20))
@@ -291,8 +290,8 @@ class TestProcessGroupRecovery:
 
         ⚠️ 注意失败**不体现在 error 字段**：套了 ulimit 包装后 argv[0] 是
         /bin/sh（它存在），所以 Popen 成功，缺失的目标程序表现为
-        非零 returncode（实测 126）+ stderr 里的真实原因。
-        断言写成 `error is not None` 是错的（第一版就是这么写并失败了）。
+        非零 returncode（sh 对无法执行的命令返回 126）+ stderr 里的真实原因。
+        断言写成 `error is not None` 是错的。
         """
         result = run_sandboxed(["/definitely/not/a/real/binary"],
                                limits=SandboxLimits(timeout=10))
@@ -343,7 +342,7 @@ class TestPythonCodeValidation:
         assert why, "拒绝必须给出原因，否则 LLM 无法自我纠正"
 
     def test_env_read_blocked_at_ast_layer(self, secret_env):
-        """修复前 PoC 的确切 payload，现在应被拦。"""
+        """旧实现下能读到密钥的 payload，现在应在 AST 层被拦。"""
         ok, why = validate_python_code(
             "import os\nprint(os.environ['OPENAI_API_KEY'])")
         assert not ok
@@ -396,7 +395,7 @@ class TestShellCommandValidation:
         assert argv == []
 
     @pytest.mark.parametrize("cmd", [
-        "rm -fr /",              # ★ 修复前实测放行并真实执行成功
+        "rm -fr /",              # ★ 旧黑名单因参数顺序不同而漏掉
         "rm -rf /",
         "rm -fr /tmp",
         "mv /etc/passwd /tmp/x",
@@ -571,9 +570,9 @@ class TestExecCodeEnvHandoff:
     **永远走不到 env 那一层**。
 
     后果：把 `_exec_code` 里的 `env=build_safe_env()` 改回 `env=None`
-    （即恢复完整 env 继承这个原始漏洞），118 个测试**全部照样通过** ——
-    我在反向验证时实测到了这一点。也就是说 env 白名单在集成层此前
-    完全没有回归防护，日后谁改坏了都不会被发现。
+    （即恢复完整 env 继承这个原始漏洞），绝大多数测试**照样通过** ——
+    因为 AST 那道防线先拦住了读环境变量的代码。也就是说 env 白名单在集成层
+    此前没有回归防护，日后谁改坏了都不会被发现。
 
     所以这里直接 monkeypatch run_sandboxed，捕获 _exec_code 传进去的
     env 参数本身，正面验证"密钥没有被传递下去"。
@@ -680,7 +679,7 @@ class TestRunShellIntegration:
         assert "integration-ok" in out["stdout"]
 
     def test_rm_fr_root_rejected(self, app, db, test_user, indexed_repo):
-        """★ 修复前实测这条会放行并真实执行成功（returncode 0）。"""
+        """★ 旧黑名单实现会放行这条（参数顺序调换绕过子串匹配）。"""
         from app.services.tool_service import _exec_run_shell
 
         with app.app_context():

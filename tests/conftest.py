@@ -128,7 +128,7 @@ def _restore_global_config(app):
         "WEBHOOK_ALLOWED_HOSTS",
         # 沙箱相关：test_sandbox.py 会临时关掉 SANDBOX_ENABLED / CODE_EXEC_ENABLED
         # 来验证降级路径，还会改 SANDBOX_TIMEOUT 验证 clamp 逻辑。
-        # ⚠️ 不还原的后果已实测到：SANDBOX_ENABLED=False 泄漏到后续用例，
+        # ⚠️ 不还原的后果：SANDBOX_ENABLED=False 泄漏到后续用例，
         #    导致 AST 校验被整体跳过，"危险代码应被拒"的断言莫名失败 ——
         #    而且失败点离真正的原因隔了好几个测试，极难定位。
         "CODE_EXEC_ENABLED",

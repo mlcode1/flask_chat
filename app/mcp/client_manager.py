@@ -8,6 +8,7 @@ MCP Client Manager - 管理 MCP 服务器连接和工具调用
 import asyncio
 import json
 import logging
+import ssl
 import threading
 from typing import Dict, List, Optional, Any, Awaitable, Callable, Iterable
 
@@ -16,6 +17,11 @@ try:
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
     from mcp.client.sse import sse_client
+    # httpx2 与工厂从 mcp 自己的 _httpx_utils 取，保证版本一致：
+    # 本机同时装了 httpx(0.28) 和 httpx2(2.10) 两个独立模块，mcp 内部用 httpx2，
+    # 直接 `import httpx` 拿到的类传进 mcp 客户端会在运行时炸。
+    from mcp.shared import _httpx_utils as _mcp_httpx_utils
+    _MCP_HTTPX = _mcp_httpx_utils.httpx2
     MCP_AVAILABLE = True
 except ImportError:
     MCP_AVAILABLE = False
@@ -23,8 +29,75 @@ except ImportError:
     StdioServerParameters = None
     stdio_client = None
     sse_client = None
+    _MCP_HTTPX = None
+
+# streamableHttp 单独 try：它是 mcp 较新版本才有的传输方式，
+# 老版本没有该模块时只降级掉这一种 transport，不影响 stdio/sse 可用。
+#
+# ⚠️ 函数名是 streamable_http_client（下划线分隔），**不是** streamablehttp_client。
+#    凭印象写成后者会 ImportError。
+# ⚠️ 它的签名与 sse_client 不同：**没有 headers / timeout / httpx_client_factory 参数**，
+#    请求头和 SSL 必须通过 http_client=<自建 AsyncClient> 注入，且生命周期由调用方管。
+try:
+    from mcp.client.streamable_http import streamable_http_client
+    STREAMABLE_HTTP_AVAILABLE = True
+except ImportError:
+    STREAMABLE_HTTP_AVAILABLE = False
+    streamable_http_client = None
 
 logger = logging.getLogger(__name__)
+
+
+# ════════════════════════════════════════════════════════════
+# 远程 MCP（sse / streamableHttp）的 httpx 客户端构造
+# ════════════════════════════════════════════════════════════
+#
+# ⚠️ 必须自建 SSLContext 用 certifi 的 CA，不能用 httpx2 的默认行为。
+#    原因是一条环境级冲突：
+#      run.py 的 eventlet.monkey_patch(socket=True) 把 ssl.SSLContext 换成
+#      GreenSSLContext；而 httpx2 默认 verify=True 会走 macOS 的 truststore，
+#      truststore._ssl_constants 内部用
+#        `_original_super_SSLContext.verify_mode.__set__(ctx, mode)`
+#      这个「绕过子类的 super() hack」，在 GreenSSLContext 下解析回自己 →
+#      无限递归 → RecursionError → 被 anyio 包成
+#      ExceptionGroup("unhandled errors in a TaskGroup")，日志里根本看不出是 SSL 问题。
+#    显式传 certifi 证书链即可绕开 truststore 那条路径。
+_MCP_SSL_CONTEXT = None
+
+
+def _mcp_ssl_context():
+    """返回一个用 certifi CA 构造的 SSLContext（进程内缓存，跨连接复用）。
+
+    certifi 缺失时退回系统默认 CA（ssl.create_default_context()），
+    那条路径不含 truststore 的递归 hack，同样安全。
+    """
+    global _MCP_SSL_CONTEXT
+    if _MCP_SSL_CONTEXT is None:
+        try:
+            import certifi
+            _MCP_SSL_CONTEXT = ssl.create_default_context(cafile=certifi.where())
+        except ImportError:
+            logger.warning("certifi 不可用，MCP 的 TLS 回退到系统默认 CA")
+            _MCP_SSL_CONTEXT = ssl.create_default_context()
+    return _MCP_SSL_CONTEXT
+
+
+def _build_mcp_http_client(headers=None, timeout=None, auth=None):
+    """构造带 certifi 证书链的 httpx2.AsyncClient。
+
+    签名刻意兼容 mcp 的 McpHttpClientFactory 协议
+    （(headers, timeout, auth) -> AsyncClient），因此既能作为
+    sse_client(httpx_client_factory=...) 传入，也能被 streamableHttp 直接调用。
+    """
+    kwargs = {"verify": _mcp_ssl_context()}
+    if timeout is not None:
+        kwargs["timeout"] = timeout
+    if headers is not None:
+        kwargs["headers"] = headers
+    if auth is not None:
+        kwargs["auth"] = auth
+    return _MCP_HTTPX.AsyncClient(**kwargs)
+
 
 
 # sse URL 的主机白名单（来自 config.MCP_SSE_ALLOWED_HOSTS）。
@@ -39,7 +112,7 @@ _sse_allowed_hosts: Optional[frozenset] = None
 # 却没有任何常量承载这个语义，改起来要同时动注释和循环次数，极易失配。
 CONNECT_TIMEOUT_SECONDS = 30.0
 
-# sse_client 的 HTTP 超时。mcp 的默认值是 **5.0 秒**（实测 inspect.signature 确认），
+# sse_client 的 HTTP 超时。mcp 库默认值是 **5.0 秒**，
 # 对远端 MCP 服务偏紧：握手慢于 5s 就失败，且异常被 anyio 包成 ExceptionGroup，
 # 日志里看不出是超时，排查成本很高。
 SSE_HTTP_TIMEOUT_SECONDS = 30.0
@@ -135,10 +208,30 @@ class MCPServerConnection:
             self._stop_event = asyncio.Event()
             
             # 在后台任务中启动连接
-            if self.transport == 'stdio':
+            #
+            # ⚠️ transport 必须先归一化再比较：路由层 add_server 会做
+            #    `.strip().lower()`，所以存进数据库的是 `streamablehttp`（全小写），
+            #    而远程服务的文档常写成驼峰 `streamableHttp`。
+            #    若按字面值比较，用户照着文档填就会落到 else 分支被拒，
+            #    或者更糟 —— 静默连不上且看不出原因。
+            transport_key = (self.transport or '').strip().lower()
+
+            if transport_key == 'stdio':
                 connect_task = asyncio.create_task(self._connect_stdio())
-            elif self.transport == 'sse':
+            elif transport_key == 'sse':
                 connect_task = asyncio.create_task(self._connect_sse())
+            elif transport_key in ('streamablehttp', 'streamable_http', 'http'):
+                # 部分远程 MCP 只暴露 streamableHttp：端点返回
+                # application/json 而非 text/event-stream，用 sse_client 连会直接报
+                # "Expected response with content type 'text/event-stream'"。
+                # 三种写法都接受，因为不同客户端/文档的命名不一致，归一化后走同一实现。
+                if not STREAMABLE_HTTP_AVAILABLE:
+                    logger.error(
+                        f"MCP 服务器 {self.name} 使用 streamableHttp，"
+                        f"但当前 mcp 库版本不支持（需要 mcp.client.streamable_http）"
+                    )
+                    return False
+                connect_task = asyncio.create_task(self._connect_streamable_http())
             else:
                 logger.error(f"Unsupported transport: {self.transport}")
                 return False
@@ -249,18 +342,23 @@ class MCPServerConnection:
         # 使用 async with 自动管理上下文。
         #
         # ⚠️ 两个超时都必须显式传，不能用 mcp 的默认值：
-        #   timeout          mcp 默认仅 **5.0s**（实测 inspect.signature 确认），
-        #                    控制握手等常规 HTTP 操作。远端 MCP 服务冷启动或
-        #                    跨网络时很容易超过 5s，失败后异常还会被 anyio 包成
-        #                    ExceptionGroup，日志里看不出是超时，排查成本极高。
+        #   timeout          mcp 默认仅 **5.0s**，控制握手等常规 HTTP 操作。
+        #                    远端 MCP 服务冷启动或跨网络时很容易超过 5s，
+        #                    失败后异常还会被 anyio 包成 ExceptionGroup，
+        #                    日志里看不出是超时，排查成本极高。
         #   sse_read_timeout 控制「等待下一个 SSE 事件」，是**空闲连接**的存活
         #                    上限而非握手超时，默认 300s。设太短会把正常的空闲
         #                    连接掐断，所以保守保留 300s 并做成可配置。
+        #
+        # ⚠️ httpx_client_factory 必须传 _build_mcp_http_client：sse 同样走 httpx2，
+        #    默认会触发 eventlet monkey_patch + truststore 的 RecursionError
+        #    （与 streamableHttp 同根因，见模块顶部说明）。不传则 https 的 sse 端点连不上。
         async with sse_client(
             url,
             headers=headers,
             timeout=SSE_HTTP_TIMEOUT_SECONDS,
             sse_read_timeout=SSE_READ_TIMEOUT_SECONDS,
+            httpx_client_factory=_build_mcp_http_client,
         ) as (read_stream, write_stream):
             async with ClientSession(read_stream, write_stream) as session:
                 await session.initialize()
@@ -276,6 +374,64 @@ class MCPServerConnection:
                 
                 self._connected = False
                 self.session = None
+
+    async def _connect_streamable_http(self):
+        """通过 streamableHttp 连接到远程 MCP 服务器（在后台任务中运行）。
+
+        适用对象：只暴露 streamableHttp 的远程 MCP。它们的端点返回
+        application/json，用 sse_client 连会直接失败：
+            "Expected response with content type 'text/event-stream', got 'application/json'"
+
+        与 _connect_sse 的实现差异（见模块顶部导入注释）：
+          1. streamable_http_client **没有 headers / timeout / factory 参数**，
+             请求头与 SSL 只能通过 http_client=<自建 AsyncClient> 注入。
+          2. 传入的 http_client 由**我们自己管生命周期**：其源码里是
+             `client_provided = http_client is not None`，仅在未传入时才
+             `stack.enter_async_context(client)`。所以不套 async with 会泄漏连接池。
+          3. timeout 类型必须用 mcp 自己的 httpx 模块（_MCP_HTTPX），
+             httpx 与 httpx2 是两个独立模块，传错版本会在运行时炸。
+          4. SSL 必须用 _build_mcp_http_client（certifi 证书链），否则 eventlet
+             monkey_patch + truststore 会触发 RecursionError（见模块顶部说明）。
+        """
+        url = self.config.get('url')
+        headers = self.config.get('headers', {})
+
+        if not url:
+            raise ValueError("streamableHttp transport requires 'url' parameter")
+
+        # 纵深防御：与 sse 同样在连接前复检 SSRF（配置可能来自 .env / 直接改库 / reconnect）
+        try:
+            from app.services.ssrf_guard import SSRFValidationError, validate_sse_url
+            validate_sse_url(url, _sse_allowed_hosts)
+        except SSRFValidationError as e:
+            logger.error(f"拒绝连接 MCP 服务器 {self.name}：SSRF 校验未通过 - {e}")
+            raise ValueError(f"URL 未通过 SSRF 校验: {e}") from e
+
+        # read 超时对应 SSE 的「等待下一个事件」语义，是空闲连接存活上限而非握手超时，
+        # 与 _connect_sse 的 SSE_READ_TIMEOUT_SECONDS 保持一致的取值理由。
+        timeout = _MCP_HTTPX.Timeout(
+            SSE_HTTP_TIMEOUT_SECONDS, read=SSE_READ_TIMEOUT_SECONDS
+        )
+        async with _build_mcp_http_client(headers=headers or None, timeout=timeout) as http_client:
+            async with streamable_http_client(url, http_client=http_client) as (
+                read_stream, write_stream
+            ):
+                async with ClientSession(read_stream, write_stream) as session:
+                    await session.initialize()
+                    self.session = session
+
+                    await self._list_tools()
+                    self._connected = True
+                    logger.info(
+                        f"Connected to MCP server: {self.name} "
+                        f"(streamableHttp, {len(self.tools)} tools)"
+                    )
+
+                    # 保持连接活跃，直到收到停止信号
+                    await self._stop_event.wait()
+
+                    self._connected = False
+                    self.session = None
 
     async def _list_tools(self):
         """拉取工具列表并转换为 OpenAI function calling 格式"""

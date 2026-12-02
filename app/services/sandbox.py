@@ -9,35 +9,26 @@
   ② 防恶意用户 —— 诱导模型执行代码，窃取服务端密钥或探测内网
   ③ 防多用户互窜 —— A 用户读到 B 用户的文件或数据
 
-修复前的真实状况（已用 PoC 实测确认，非推测）：
-  - _exec_code 继承完整 os.environ → `import os; os.environ['OPENAI_API_KEY']`
-    直接读出 36 字符密钥；TAVILY_API_KEY(58) / DATABASE_URL(59) /
-    FLASK_SECRET_KEY(64) 同样可读。"os.environ" 根本不在 forbidden 列表里。
-  - _exec_run_shell 的黑名单只有 4 个子串，`rm -fr /`（调换参数顺序）
-    实测放行且真实执行成功（returncode 0）；`chmod 0777`、`dd  if=`（双空格）
-    同样绕过。且 shell=True 继承完整 env。
-
 ═══════════════════════════════════════════════════════════════════════
-防护手段与实测有效性（macOS Darwin 25.6.0 / Python 3.14.6 逐项验证）
+防护手段（为什么用它们）
 ═══════════════════════════════════════════════════════════════════════
-✅ env 白名单     ：只传 PATH/LANG/HOME/TMPDIR 等。实测 297 → 2 个变量，
-                   4 个密钥全部归零；且解释器与第三方库（requests 2.34.2）
-                   仍正常工作。**这是堵死密钥泄露的核心手段。**
-✅ RLIMIT_CPU     ：ulimit -t。实测死循环 rc=-24（SIGXCPU），2.0s 被杀。
-                   这是 subprocess timeout 之外唯一能治 CPU 密集的手段 ——
-                   timeout 只是"不等了"，线程仍在跑。
-✅ RLIMIT_FSIZE   ：ulimit -f。实测写 10MB 触发 OSError Errno 27。
-✅ RLIMIT_NOFILE  ：ulimit -n。实测打开 100 个 fd 触发 Errno 24。
-✅ 进程组隔离     ：start_new_session=True 实测使子进程成为新组长，
-                   超时可 killpg 回收整棵树，不留孤儿。
+env 白名单    ：子进程只继承 PATH/LANG/HOME/TMPDIR 等少数变量，剥离全部密钥。
+                **这是堵死密钥泄露的核心手段** —— 即便代码绕过了 AST 校验，
+                密钥也根本不在子进程环境里，读不到。解释器与第三方库仍正常工作。
+RLIMIT_CPU    ：ulimit -t 限制 CPU 时间，由内核记账并主动发 SIGXCPU。
+                这是 subprocess 墙钟 timeout 之外唯一能治 CPU 密集的手段 ——
+                timeout 到点只是「不再等」，进程仍在烧 CPU 继续跑。
+RLIMIT_FSIZE  ：ulimit -f 限制单文件写入大小，防写爆磁盘。
+RLIMIT_NOFILE ：ulimit -n 限制可同时打开的 fd 数，防句柄耗尽。
+进程组隔离     ：start_new_session=True 使子进程成为新进程组组长，
+                超时时才能 killpg 回收整棵进程树，不留孤儿子进程。
 
-❌ RLIMIT_AS/DATA ：macOS 上 setrlimit 直接抛
-                   `ValueError: current limit exceeds maximum limit`。
-                   **内存限制在本平台做不到**，代码里 try 住跳过，不影响其余限制。
-⛔ RLIMIT_NPROC   ：**绝对不能用**。macOS 按【用户】统计全部进程数，
-                   实测设 1 和 500 都导致 fork 失败（BlockingIOError Errno 35）。
-                   若在 Flask 主进程里设低，之后整个服务再也 fork 不出子进程。
-                   写探测脚本时就因它把自己锁死过。
+内存限制（做不到）：macOS 上 RLIMIT_AS/DATA 的 setrlimit 直接抛
+                `ValueError: current limit exceeds maximum limit`。
+                代码里 try 住跳过，不影响其余限制生效。
+RLIMIT_NPROC（禁止用）：macOS 按【用户】统计全部进程数而非按进程组，
+                把它设低会导致父进程自身也无法再 fork。若在 Flask 主进程里
+                误设，之后整个服务再也 spawn 不出子进程，等于自锁。
 
 ═══════════════════════════════════════════════════════════════════════
 为什么用 `sh -c 'ulimit ...; exec "$@"'` 而不是 preexec_fn
@@ -46,19 +37,18 @@ CPython 文档明确警告 preexec_fn 在多线程进程中**可能死锁**（fo
 只允许调用 async-signal-safe 函数）。本项目有 MCP 专用事件循环线程 + eventlet
 greenlet，正是该警告针对的场景。
 
-`ulimit + exec "$@"` 惯用法把限制逻辑放进子进程自己的 shell，父进程零风险，
-且实测同样有效。`exec "$@"` 配合 args 分离传递（args[0] 占位 $0），用户参数
-按**字面**传递不经 shell 二次解析 —— 实测 `echo "hello; touch /tmp/x"`
-输出字面字符串，注入文件未被创建。
+`ulimit + exec "$@"` 惯用法把限制逻辑放进子进程自己的 shell，父进程零风险。
+`exec "$@"` 配合 args 分离传递（args[0] 占位 $0），用户参数按**字面**传给目标
+程序、不经 shell 二次解析，因此参数里含 `;` `|` `$()` 也无法注入新命令。
 
 ═══════════════════════════════════════════════════════════════════════
 本模块不解决的问题（诚实声明）
 ═══════════════════════════════════════════════════════════════════════
 - **内存限制**：macOS 无可用 rlimit，大内存分配仍可能拖垮机器。
-- **文件系统隔离**：sandbox-exec（Seatbelt）实测 `sandbox_apply: Operation
-  not permitted`（且为 macOS 专属、Apple 已弃用），未采用。因此 execute_code
-  里的 `open()` 仍能读写当前用户可及的文件 —— 靠 AST 校验拦常见写法，
-  但 AST 绕过手段极多，这只是提高门槛而非绝对防线。
+- **文件系统隔离**：sandbox-exec（Seatbelt）在本环境不可用（`sandbox_apply`
+  返回 Operation not permitted，且为 macOS 专属、Apple 已弃用），未采用。
+  因此 execute_code 里的 `open()` 仍能读写当前用户可及的文件 —— 靠 AST 校验
+  拦常见写法，但 AST 绕过手段极多，这只是提高门槛而非绝对防线。
   真正要硬隔离需上容器（--network none --read-only --cap-drop ALL），
   那会引入 Docker 运行时依赖，本项目当前未采用。
 - **网络隔离**：无 --network none，代码仍可发起出站请求。
@@ -109,7 +99,7 @@ class SandboxError(Exception):
 
 @dataclass(frozen=True)
 class SandboxLimits:
-    """资源限制。所有值都经 macOS 实测确认可用或已标注平台限制。"""
+    """资源限制。各项对应 macOS 上可用的 rlimit，平台限制见模块 docstring。"""
 
     cpu_seconds: int = 10          # ulimit -t：CPU 时间上限，治死循环
     fsize_kb: int = 20480          # ulimit -f：单文件写入上限（KB），默认 20MB
@@ -167,7 +157,6 @@ def _build_ulimit_argv(args: list, limits: SandboxLimits) -> list:
     ⚠️ 三个关键点：
       1. `exec "$@"` 而非把命令拼进字符串 —— args 按**字面**传递，
          不经 shell 二次解析，因此参数里含 `;` `|` `$()` 也注入不了。
-         实测：echo "hello; touch /tmp/x" 输出字面串，文件未创建。
       2. argv[3] 的 "sh" 是 $0 占位符，真正的参数从 $1 开始。
          少了这个占位，args[0] 会被当成 $0 吃掉。
       3. ulimit 的值必须是**整数**，直接拼进 shell 字符串。
@@ -392,7 +381,7 @@ SHELL_DENYLIST = frozenset({
 # 但按字符扫描会把它当成命令替换而拒掉（第一版实现正是这么错的）。
 #
 # 正确做法：用 shlex(punctuation_chars=True) 分词，该模式下真正的操作符
-# 会成为**独立 token**，而引号内的括号留在参数 token 里。实测对比：
+# 会成为**独立 token**，而引号内的括号留在参数 token 里。分词结果对比：
 #   python -c 'print(1)'   -> 操作符 token: 无      （合法，放行）
 #   cat f.txt; rm -rf /    -> 操作符 token: ';'     （拦截）
 #   echo $(whoami)         -> 操作符 token: '(' ')' （拦截）
@@ -401,7 +390,7 @@ SHELL_OPERATOR_TOKENS = frozenset({
     ";", "|", "&", "&&", "||", "<", ">", ">>", "<<", "<<<", "(", ")",
 })
 
-# shlex 的 punctuation_chars **不识别反引号**（实测 `ls` 被当普通 token），
+# shlex 的 punctuation_chars **不识别反引号**（`ls` 会被当成普通 token），
 # 而反引号是命令替换，必须单独对原串拦一道。
 SHELL_BANNED_SUBSTRINGS = ("`",)
 

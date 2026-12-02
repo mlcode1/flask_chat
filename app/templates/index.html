@@ -92,6 +92,7 @@
                             <select id="mcp-transport-input" class="modal-input">
                                 <option value="stdio">stdio（本地进程）</option>
                                 <option value="sse">sse（远程服务）</option>
+                                <option value="streamablehttp">streamableHttp（远程服务）</option>
                             </select>
                         </div>
                         <div class="form-group" id="mcp-stdio-fields">
@@ -102,7 +103,7 @@
                         </div>
                         <div class="form-group" id="mcp-sse-fields" style="display:none;">
                             <label>URL</label>
-                            <input type="text" id="mcp-url-input" placeholder="如: http://127.0.0.1:8080/sse" class="modal-input">
+                            <input type="text" id="mcp-url-input" placeholder="如: https://example.com/mcp（含鉴权参数按服务商要求拼在 URL 或填入 headers）" class="modal-input">
                         </div>
                         <div class="form-group">
                             <label>环境变量（JSON，可选）</label>

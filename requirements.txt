@@ -1,7 +1,18 @@
 Flask==3.1.1
 Flask-SQLAlchemy==3.1.1
 Flask-CORS==5.0.1
+# 主库驱动（DATABASE_URL 用 postgresql+psycopg:// 前缀）
 psycopg[binary]==3.3.5
+# 代码索引子系统的驱动。必须显式声明，不能依赖传递安装：
+#   code_index_service.py / code_index_builder.py 共 4 处 import psycopg2、
+#   4 处 psycopg2.connect()、1 处 except psycopg2.Error，
+#   且 PGVectorStore.from_params() 内部默认构造 postgresql+psycopg2:// 连接串。
+# 当前它恰好由 llama-index-vector-stores-postgres 声明为依赖
+# （psycopg2-binary>=2.9.9,<3.0.0）而被自动装上，但那是**间接依赖**——
+# 一旦上游改用 psycopg3、或该包被移除，代码索引会在运行时 ImportError，
+# 且失败点离根因很远（delete_index 还会把异常吞成 status=error 静默残留向量表）。
+# 与 certifi 同理：直接 import 的包就必须直接声明。
+psycopg2-binary>=2.9.9,<3.0.0
 openai==1.82.0
 python-dotenv==1.1.0
 gunicorn==23.0.0
@@ -25,3 +36,10 @@ tree-sitter-python>=0.21.0
 
 # MCP (Model Context Protocol)
 mcp>=1.0.0
+# 远程 MCP（sse / streamableHttp）的 TLS 证书链。
+# 必需：httpx2 默认用 macOS 的 truststore 校验证书，而 truststore 的 verify_mode
+# setter 在 eventlet.monkey_patch(socket=True) 换上的 GreenSSLContext 下会无限递归
+# （RecursionError，被包成 ExceptionGroup，日志看不出是 SSL 问题）。client_manager
+# 用 certifi 的 CA 自建 SSLContext 绕开该路径。缺失时代码会回退到
+# ssl.create_default_context()（同样绕开 truststore），故 certifi 是首选而非硬依赖。
+certifi>=2024.2.2
