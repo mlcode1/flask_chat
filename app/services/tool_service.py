@@ -553,7 +553,7 @@ def _dispatch_tool(name, args, user_id=None):
         return _exec_query_database(args)
 
     if name == "read_file":
-        return _exec_read_file(args)
+        return _exec_read_file(args, user_id=user_id)
 
     if name == "write_file":
         return _exec_write_file(args, user_id)
@@ -847,9 +847,26 @@ def _exec_code(args):
             )
 
     tmp_path = None
+    tmp_dir = None
     try:
+        # ⚠️ 工作目录隔离：沙箱开启时，把脚本写进一个独立临时空目录并以此为 cwd。
+        #
+        # 为什么必要：run_sandboxed 不传 cwd 时子进程继承 Flask 进程的工作目录，
+        # 也就是项目根目录 —— 而 `.env`（含全部密钥）恰好在那里。此时
+        # env 白名单形同虚设：密钥虽然不在环境变量里，但磁盘上的 .env 是普通文件，
+        # 代码读它即可。AST 校验只能算软防线（能绕过的写法很多），所以必须从
+        # 「文件不在手边」这一层兜住。
+        #
+        # 仅在 sandbox_on 时启用：SANDBOX_ENABLED=false 是排障用的退回旧行为模式，
+        # 那时应保留原有语义，不改变用户代码能访问的路径。
+        if sandbox_on:
+            tmp_dir = tempfile.mkdtemp(prefix="exec_code_")
+        else:
+            tmp_dir = None
+
         with tempfile.NamedTemporaryFile(
-            mode="w", suffix=".py", delete=False, encoding="utf-8"
+            mode="w", suffix=".py", delete=False, encoding="utf-8",
+            dir=tmp_dir,
         ) as tmp:
             tmp.write(code)
             tmp_path = tmp.name
@@ -866,6 +883,7 @@ def _exec_code(args):
             [sys.executable, tmp_path],
             limits=limits,
             env=build_safe_env() if sandbox_on else None,
+            cwd=tmp_dir,
         )
 
         if result["timed_out"]:
@@ -895,6 +913,27 @@ def _exec_code(args):
                 os.unlink(tmp_path)
             except OSError as e:
                 logger.warning("清理临时脚本失败 %s: %s", tmp_path, e)
+
+        # 隔离目录也要清掉：用户代码可能在 cwd 里又写了文件，
+        # 所以不能用 os.rmdir（非空会 ENOTEMPTY），只能递归删除。
+        # ⚠️ 递归删除必须带前置约束，否则一旦 tmp_dir 被意外赋值成别的路径
+        #    后果不可逆：这里要求它确实位于系统临时目录之下，且 basename
+        #    以本函数的 mkdtemp 前缀开头，两个条件同时满足才删。
+        if tmp_dir:
+            try:
+                import shutil
+                real_tmp = os.path.realpath(tmp_dir)
+                sys_tmp = os.path.realpath(tempfile.gettempdir())
+                name_ok = os.path.basename(real_tmp).startswith("exec_code_")
+                under_tmp = (real_tmp == sys_tmp
+                             or real_tmp.startswith(sys_tmp + os.sep))
+                if under_tmp and name_ok and os.path.isdir(real_tmp):
+                    shutil.rmtree(real_tmp, ignore_errors=True)
+                else:
+                    logger.warning(
+                        "跳过清理隔离目录（不满足临时目录前置条件）: %s", tmp_dir)
+            except OSError as e:
+                logger.warning("清理隔离目录失败 %s: %s", tmp_dir, e)
 
 
 def _exec_query_database(args):
@@ -954,7 +993,7 @@ def _exec_query_database(args):
         return json.dumps({"error": f"查询失败: {str(e)}"}, ensure_ascii=False)
 
 
-def _exec_read_file(args):
+def _exec_read_file(args, user_id=None):
     """读取知识库中的文件"""
     filename = args.get("filename", "")
     if not filename:
@@ -968,10 +1007,20 @@ def _exec_read_file(args):
     if not current_app.config.get("KNOWLEDGE_SEARCH_ENABLED", False):
         return json.dumps({"error": "知识库查询功能未启用，无法读取知识库文件"}, ensure_ascii=False)
 
-    # 在知识库文档中查找
+    # ⚠️ fail-closed 归属校验：user_id 为空时拒绝。
+    # 原来本函数不接收 user_id，按 filename 查 Document 时不过滤归属，
+    # 用户 A 能用 read_file 读到用户 B 上传的同名文档（水平越权）。
+    # 这与 rag_service.search/list/delete 是同一漏洞家族，必须一并堵上，
+    # 否则知识库的跨用户隔离仍是漏的。
+    if user_id is None:
+        logger.warning("拒绝无归属的 read_file：user_id 为空（可能导致跨用户读取）")
+        return json.dumps({"error": "无法确定文档归属，拒绝读取"}, ensure_ascii=False)
+
+    # 在知识库文档中查找（限定当前用户）
     from app.models import Document, DocumentChunk
-    doc = Document.query.filter_by(filename=filename).first()
+    doc = Document.query.filter_by(filename=filename, user_id=user_id).first()
     if not doc:
+        # 不区分"不存在"与"属于他人"，避免泄露文件名是否存在于他人库中
         return json.dumps({"error": f"文件 {filename} 不在知识库中"}, ensure_ascii=False)
 
     chunks = DocumentChunk.query.filter_by(document_id=doc.id).order_by(DocumentChunk.chunk_index).all()

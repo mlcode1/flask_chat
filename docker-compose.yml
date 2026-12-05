@@ -38,7 +38,14 @@ services:
     build: .
     container_name: flask_chat_web
     environment:
-      - DATABASE_URL=postgresql://postgres:postgres@postgres:5432/flask_chat
+      # ⚠️ 必须带 +psycopg 前缀，与 .env / .env.example 保持一致。
+      # 裸 postgresql:// 会被 SQLAlchemy 2.0 解析成 psycopg2 驱动。
+      # 两套驱动虽都会被安装（psycopg2-binary 由 llama-index-vector-stores-postgres
+      # 传递引入），ORM 用哪个都能跑，但同一份代码在容器走 psycopg2、
+      # 本地走 psycopg3，排查问题时极易困惑。
+      # 另外 config._build_testing_database_uri() 会用本值的 scheme 推导测试库
+      # URI（只替换库名），裸前缀会连带让测试库也走 psycopg2。
+      - DATABASE_URL=postgresql+psycopg://postgres:postgres@postgres:5432/flask_chat
       - REDIS_URL=redis://redis:6379/0
       - REDIS_ENABLED=true
       - FLASK_ENV=production

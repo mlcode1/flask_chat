@@ -7,7 +7,11 @@ import logging
 from typing import List, Dict, Any, Optional
 from dataclasses import dataclass
 from app.services.ai_service import AIService
-from app.services.tool_service import execute_tool
+from app.services.tool_service import (
+    execute_tool,
+    is_dangerous_tool,
+    get_dangerous_tool_reason,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -45,7 +49,7 @@ class AgentWorkflow:
         self.ai_service = AIService(model=model)
         self.max_steps = max_steps
     
-    def run(self, task: str, context: str = "", on_step=None) -> AgentResult:
+    def run(self, task: str, context: str = "", on_step=None, user_id=None) -> AgentResult:
         """
         执行 Agent 任务
         
@@ -53,6 +57,9 @@ class AgentWorkflow:
             task: 用户任务描述
             context: 上下文信息
             on_step: 步骤回调函数，接收 AgentStep 对象
+            user_id: 发起请求的用户 ID。必须透传给 execute_tool ——
+                     工具内部靠它做仓库权限校验与路径白名单，
+                     传 None 等于以匿名身份执行，会绕过归属校验。
             
         Returns:
             AgentResult: 执行结果
@@ -69,11 +76,18 @@ class AgentWorkflow:
 
 可用工具：
 - get_current_time: 获取当前时间
-- calculate: 执行数学计算
 - knowledge_search: 搜索知识库
-- search_code: 搜索代码库
-- query_database: 查询数据库
-- execute_code: 执行 Python 代码
+- search_code: 搜索代码库（可传 repo 指定仓库）
+- read_file: 读取文件内容
+- read_code_file: 读取已索引代码库中的文件
+- list_dir: 列出目录内容
+
+注意：
+- calculate 不是可用工具，算术请直接在 thinking 中完成。
+- execute_code / query_database / write_file / edit_file / run_shell / web_search
+  属于危险工具，本工作流没有人工确认通道，一律不可调用。
+  若任务必须用到它们，请直接给出 final_answer 说明需要用户在对话窗口中操作，
+  不要反复尝试调用（会被拒绝并浪费步数）。
 
 输出格式：
 每次回复使用以下 JSON 格式：
@@ -152,8 +166,24 @@ class AgentWorkflow:
                     if on_step:
                         on_step(step)
                     
-                    # 执行工具
-                    tool_result = execute_tool(tool_name, tool_args)
+                    # 危险工具在本路径一律拒绝（fail-closed）。
+                    # 确认机制实现在 ai_service.stream_response 里，依赖
+                    # conversation_id 与 on_confirm_request 回调；本工作流走
+                    # sync_complete，两者都没有，无法弹出确认。
+                    # 若放行，LLM 规划的 execute_code / query_database / write_file
+                    # 会在无人确认的情况下直接执行。
+                    if is_dangerous_tool(tool_name):
+                        tool_result = json.dumps({
+                            "error": f"Agent 工作流不支持执行危险工具 '{tool_name}'："
+                                     f"{get_dangerous_tool_reason(tool_name)}。"
+                                     f"请在对话窗口中使用该功能以便人工确认。"
+                        }, ensure_ascii=False)
+                        logger.warning(
+                            f"拒绝 Agent 路径的危险工具调用: {tool_name} (user_id={user_id})"
+                        )
+                    else:
+                        # 执行工具（透传 user_id 以启用归属校验）
+                        tool_result = execute_tool(tool_name, tool_args, user_id=user_id)
                     
                     steps[-1].tool_result = tool_result
                     # 再次触发回调以更新工具结果

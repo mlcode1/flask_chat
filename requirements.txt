@@ -31,8 +31,18 @@ eventlet>=0.41.0
 llama-index>=0.10.0
 llama-index-embeddings-ollama>=0.1.0
 llama-index-vector-stores-postgres>=0.1.0
+# tree-sitter 语法包：CodeSplitter 靠它们做语法感知切分（切分点落在函数/类边界，
+# 不会把函数签名从中间截断）。code_index_builder._TS_LANG_MAP 会尝试导入下面这 5 个包，
+# 因此必须显式声明 —— 此前只声明了 tree-sitter-python，其余 4 个在本机装着纯属巧合
+# （其他项目带进来的），换一台机器就会静默降级成按字符切分，代码块质量下降却无任何报错。
+# 未在此列出的扩展名（.rs/.cpp/.c/.json/.yaml/.html/.css 等）本来就没有对应语法包，
+# _load_tree_sitter_parser 返回 None、由 _make_splitter 降级到 SentenceSplitter。
 tree-sitter>=0.21.0
 tree-sitter-python>=0.21.0
+tree-sitter-javascript>=0.21.0
+tree-sitter-typescript>=0.20.0
+tree-sitter-java>=0.21.0
+tree-sitter-go>=0.21.0
 
 # MCP (Model Context Protocol)
 mcp>=1.0.0

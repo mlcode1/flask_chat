@@ -8,6 +8,8 @@ import psycopg2
 from openai import OpenAI
 from flask import current_app
 
+from app.utils import is_valid_repo_name
+
 logger = logging.getLogger(__name__)
 
 
@@ -83,6 +85,12 @@ def search_code(query: str, repo_name: str = None, top_k: int = None, user_id: i
         top_k = current_app.config.get("CODE_INDEX_TOP_K", 8)
     
     if repo_name is not None:
+        # repo_name 来自 LLM 的工具参数，会直接拼进 SQL 表名（表名无法参数化），
+        # 必须先过白名单。非法名一律拒绝 —— 与"仓库不存在"同样返回空结果，
+        # 避免把注入 payload 带进 SQL。
+        if not is_valid_repo_name(repo_name):
+            logger.warning(f"拒绝非法仓库名: {repo_name!r}")
+            return []
         # 指定了仓库名，校验该用户是否有权限访问
         if user_id is not None:
             allowed_repos = list_indexed_repos(user_id=user_id)
@@ -96,7 +104,13 @@ def search_code(query: str, repo_name: str = None, top_k: int = None, user_id: i
         if not indexed_repos:
             logger.warning("没有找到任何已索引的代码库")
             return []
-        repos_to_search = indexed_repos
+        # 仓库名来自数据库表名推断，历史数据可能存在不合规命名，逐个复检
+        repos_to_search = [r for r in indexed_repos if is_valid_repo_name(r)]
+        rejected = [r for r in indexed_repos if not is_valid_repo_name(r)]
+        if rejected:
+            logger.warning(f"跳过 {len(rejected)} 个命名不合规的仓库: {rejected}")
+        if not repos_to_search:
+            return []
         logger.info(f"未指定仓库名，搜索用户可访问的仓库: {', '.join(repos_to_search)}")
     
     all_results = []
@@ -351,7 +365,21 @@ def diagnose_index(repo_name: str) -> dict:
         dict: 包含各层数据状态、示例数据、问题诊断
     """
     logger.info(f"开始诊断索引: repo={repo_name}")
-    
+
+    # repo_name 会被拼进 SQL 表名，先过白名单
+    if not is_valid_repo_name(repo_name):
+        logger.warning(f"拒绝非法仓库名: {repo_name!r}")
+        return {
+            "repo_name": repo_name,
+            # 必须带 status/message：scripts/diagnose_index.py 会直接读这两个键
+            "status": "invalid_repo_name",
+            "message": "仓库名不合规，无法诊断",
+            "summaries": {"exists": False, "count": 0, "sample": []},
+            "chunks": {"exists": False, "count": 0, "sample": []},
+            "issues": ["仓库名不合规，无法诊断"],
+            "suggestions": ["仓库名只能包含字母、数字、下划线、连字符"]
+        }
+
     summaries_table = f"data_code_summaries_{repo_name}"
     chunks_table = f"data_code_chunks_{repo_name}"
     
@@ -512,7 +540,19 @@ def test_search(query: str, repo_name: str, mode: str = "two-layer") -> dict:
         dict: 包含搜索结果和调试信息
     """
     logger.info(f"测试搜索: repo={repo_name}, query={query[:50]}, mode={mode}")
-    
+
+    # repo_name 会被拼进 SQL 表名，先过白名单（two-layer 模式内部 search_code
+    # 也会再校验一次，这里提前拦下其余直接拼表名的模式）
+    if not is_valid_repo_name(repo_name):
+        logger.warning(f"拒绝非法仓库名: {repo_name!r}")
+        return {
+            "mode": mode,
+            "query": query,
+            "repo_name": repo_name,
+            "error": "仓库名不合规",
+            "results": []
+        }
+
     summaries_table = f"data_code_summaries_{repo_name}"
     chunks_table = f"data_code_chunks_{repo_name}"
     
@@ -609,7 +649,14 @@ def get_repo_stats(repo_name: str) -> dict:
     """获取仓库索引统计信息"""
     if not current_app.config.get("CODE_INDEX_ENABLED", False):
         return {"enabled": False}
-    
+
+    # repo_name 会被拼进 SQL 表名，先过白名单
+    if not is_valid_repo_name(repo_name):
+        logger.warning(f"拒绝非法仓库名: {repo_name!r}")
+        # indexed=False 与"表不存在"分支保持一致，调用方不必特判
+        return {"enabled": True, "indexed": False, "repo_name": repo_name,
+                "error": "仓库名不合规"}
+
     summaries_table = f"data_code_summaries_{repo_name}"
     chunks_table = f"data_code_chunks_{repo_name}"
     

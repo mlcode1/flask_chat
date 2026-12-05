@@ -264,12 +264,45 @@ def run_sandboxed(
 # Python 代码的 AST 校验（替代原 forbidden 子串黑名单）
 # ════════════════════════════════════════════════════════════════
 
-# 禁止导入的顶层模块
+# 禁止导入的顶层模块。
+#
+# ⚠️ 按攻击面分组，**不要只按「名字看着危险」来加**。这个清单的存在理由是：
+#    子进程虽然没有密钥环境变量，但项目根目录下的 `.env` 是磁盘上的普通文件，
+#    任何能打开文件的模块都等于能读密钥。所以「文件读写」与「网络出站」两类
+#    必须一起封 —— 只禁 open() 而留着 io / pathlib 等于没禁。
+#
+# 已实测过的绕过（修复前均放行且成功读到 .env 真实内容）：
+#    import pathlib; pathlib.Path(".env").read_text()
+#    import io; io.open("/etc/passwd").read()
+#    import urllib.request; urllib.request.urlopen("http://...")  # 数据外传
 BANNED_IMPORTS = frozenset({
+    # ── 进程与解释器控制（原有）──
     "subprocess", "ctypes", "socket", "multiprocessing", "threading",
     "shutil", "importlib", "sys", "os", "pty", "resource", "signal",
     "pickle", "marshal", "builtins", "__builtin__",
+
+    # ── 文件读写：open() 的各类替身 ──
+    # pathlib/io 是最直接的绕过；其余同样能自行打开文件，一并封掉。
+    "pathlib", "io", "tempfile", "glob", "fileinput", "linecache",
+    "zipfile", "tarfile", "gzip", "bz2", "lzma", "sqlite3", "dbm",
+    "shelve", "configparser", "inspect",
+
+    # ── 网络出站：密钥外传的通道 ──
+    # 注意 socket 已在上面；urllib/http/requests 等是更高层的等价能力。
+    "urllib", "urllib2", "urllib3", "requests", "http", "httpx", "aiohttp",
+    "ftplib", "smtplib", "telnetlib", "socketserver", "xmlrpc", "ssl",
+    "webbrowser",
+
+    # ── 二次执行与调试器：可绕回任意代码 ──
+    "asyncio", "code", "codeop", "runpy", "compileall", "py_compile",
+    "pdb", "bdb", "cffi",
 })
+
+# 仍允许导入的常用计算类模块（说明「没有一刀切」）：
+# json / math / re / datetime / collections / itertools / functools /
+# statistics / decimal / fractions / random / string / textwrap / pprint /
+# hashlib / base64 / uuid / time / copy / enum / dataclasses / typing
+# 这些不触及文件系统与网络，是 execute_code 的主要正当用途。
 
 # 禁止调用的内建函数
 BANNED_CALLS = frozenset({
@@ -394,23 +427,119 @@ SHELL_OPERATOR_TOKENS = frozenset({
 # 而反引号是命令替换，必须单独对原串拦一道。
 SHELL_BANNED_SUBSTRINGS = ("`",)
 
+# 敏感路径特征：这些文件**即使位于工作目录之内**也不允许通过 shell 读取。
+#
+# ⚠️ 为什么必须有这一层（_is_path_outside 补不上这个缺口）：
+#    _is_path_outside 判的是「在不在 cwd 内」，而 .env 恰恰就在 cwd（项目根）里，
+#    所以 `cat .env` 会顺利通过路径检查。仅靠包含性判断挡不住同目录的密钥文件。
+#
+# 匹配的是 token 的 basename（小写化后做子串匹配），因此
+#    .env / ./.env / ../proj/.env / config/.env.production 都会命中；
+# 而 environment.ts、dotenv.config.js 这类**正常源码文件不会误伤**
+# （它们不含 ".env" 这个带点的片段）。
+#
+# ⚠️ 分成「子串匹配」与「精确匹配」两组，不能一律用子串：
+#    `shadow` 若走子串匹配会误伤前端项目里常见的 box-shadow.css / text-shadow.js。
+#    规律是——含点号或下划线的特征片段（".env"、"id_rsa"）足够独特，可以子串匹配；
+#    普通英文单词（shadow）必须精确匹配 basename 才安全。
+SHELL_SENSITIVE_SUBSTRINGS = (
+    ".env",            # dotenv：本项目全部密钥所在
+    ".pem", ".key", ".p12", ".pfx",                 # 证书与私钥
+    ".netrc",          # HTTP 凭证
+    ".pgpass",         # PostgreSQL 密码
+    ".npmrc", ".pypirc", ".git-credentials",        # 包管理/仓库凭证
+    ".aws", ".kube",   # 云与集群凭证目录
+    "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",   # SSH 私钥
+)
+
+# 需精确匹配 basename 的通用词（子串匹配会误伤正常文件名）。
+SHELL_SENSITIVE_EXACT = frozenset({
+    "shadow", "master.passwd",       # 系统口令文件
+})
+
+# 允许出现在参数里的无害设备路径（`> /dev/null`、`cat /dev/null` 是常见写法）。
+#
+# ⚠️ 只收录空设备/零设备，**绝不包含 /tmp 或任何可写目录** ——
+#    `rm -fr /tmp`、`cp .env /tmp/leak` 必须继续被路径越界检查拦下。
+SAFE_DEVICE_PATHS = frozenset({"/dev/null", "/dev/zero"})
+
+
+def _is_sensitive_token(token: str) -> bool:
+    """判断 token 是否指向敏感凭证文件/目录（与 cwd 无关）。
+
+    对 basename 做匹配：先查精确名单，再做特征片段子串匹配。
+    用 basename 而非整串是为了避免 `/home/env/.npmrc` 这类路径里的
+    目录名造成误判；basename 也天然覆盖 `./.env`、`../x/.env` 等写法。
+
+    ⚠️ 只对「看起来像路径」的 token 生效。否则 `grep -r shadow .` 里的
+       搜索模式 `shadow` 会被当成 /etc/shadow 而误伤 —— 裸词既不含 `/`
+       也不以 `.`/`~` 开头时，它更可能是正则或字符串参数而非文件路径。
+       以 `-` 开头的 token 是命令 flag，同样不参与判断。
+    """
+    if not token or token.startswith("-"):
+        return False
+
+    looks_like_path = (
+        "/" in token
+        or token.startswith(".")
+        or token.startswith("~")
+    )
+    if not looks_like_path:
+        return False
+
+    base = os.path.basename(token.rstrip("/")).lower()
+    if not base:
+        return False
+    if base in SHELL_SENSITIVE_EXACT:
+        return True
+    return any(pat in base for pat in SHELL_SENSITIVE_SUBSTRINGS)
+
 
 def _is_path_outside(token: str, cwd_real: str) -> bool:
-    """判断一个参数 token 是否是「cwd 之外的绝对路径」。
+    """判断一个参数 token 是否是「cwd 之外的路径」。
 
     这条规则是整个 shell 防护里最关键的一环：它让 `rm -fr /` 即使
     argv[0]='rm' 在白名单里也过不去 —— 因为 `/` 不在工作目录内。
     单靠命令白名单挡不住这类攻击（rm/mv/cp 都是正当工具，
     危险的是它们的**目标**）。
+
+    绝对路径、`~` 与相对路径都要判：相对路径按 cwd 展开后再 realpath。
+    只看以 `/` 开头的 token 是不够的 —— `cat ../../etc/passwd` 同样是逃逸。
+
+    ⚠️ 局限（必须清楚）：本函数只判「在不在 cwd 内」，因此**挡不住 cwd 里面的
+       敏感文件**，例如项目根目录下的 `.env`。那一类由
+       _is_sensitive_token 单独拦截，两者缺一不可。
     """
     if not token or token.startswith("-"):
         return False
-    if not (token.startswith("/") or token.startswith("~")):
+
+    looks_like_path = (
+        token.startswith("/")
+        or token.startswith("~")
+        or token.startswith("./")
+        or token.startswith("../")
+        or "/" in token
+    )
+    # 纯命令名、flag 值、正则、包名等不是路径，不参与判断。
+    # 注意 realpath 对不存在的文件也会返回拼接后的绝对路径，所以
+    # `grep -r foo .` 的 `.`、`pytest tests/ -q` 的 `tests/` 都会落在 cwd 内而放行。
+    if not looks_like_path:
         return False
+
     try:
-        target = os.path.realpath(os.path.expanduser(token))
+        expanded = os.path.expanduser(token)
+        if not os.path.isabs(expanded):
+            expanded = os.path.join(cwd_real, expanded)
+        target = os.path.realpath(expanded)
     except Exception:
         return True   # 解析不了就按越界处理，fail-closed
+
+    # 无害的标准设备放行：`cmd > /dev/null`、`cat /dev/null` 是常见写法，
+    # 它们不是文件泄露面。⚠️ 只放 /dev 下的空设备，绝不含 /tmp ——
+    # `rm -fr /tmp` 必须是拦截项。
+    if target in SAFE_DEVICE_PATHS:
+        return False
+
     return not (target == cwd_real or target.startswith(cwd_real + os.sep))
 
 
@@ -485,6 +614,17 @@ def validate_shell_command(
                     f"参数 {token!r} 指向工作目录 {cwd_real} 之外，"
                     "禁止操作代码库以外的路径"
                 ), []
+
+    # 关 4c：敏感凭证文件（**不依赖 cwd**，cwd=None 时同样要拦）
+    #
+    # 为什么单独立一关：.env 就在 cwd（项目根）之内，关 4b 的包含性判断
+    # 对它天然放行。而 cwd=None 的调用方（如仅做语法校验的路径）根本不会走到
+    # 4b，若不在此拦截，`cat .env` 在两种情况下都能通过。
+    for token in parts[1:]:
+        if _is_sensitive_token(token):
+            return False, (
+                f"参数 {token!r} 指向敏感凭证文件，禁止通过 shell 读取"
+            ), []
 
     return True, "", parts
 

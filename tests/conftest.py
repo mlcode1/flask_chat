@@ -135,6 +135,14 @@ def _restore_global_config(app):
         "SANDBOX_ENABLED",
         "SANDBOX_TIMEOUT",
         "SKILLS_ENABLED",
+        # RAG 缓存隔离测试（test_rag_user_isolation.py 的 fresh_cache fixture）
+        # 会临时打开 CACHE_ENABLED 并调整 RAG_* 检索参数。
+        # ⚠️ CACHE_ENABLED 尤其危险：TestingConfig 默认关掉它以避免干扰断言，
+        #    一旦泄漏为 True，后续依赖"不走缓存"的用例可能拿到陈旧结果。
+        "CACHE_ENABLED",
+        "RAG_TOP_K",
+        "RAG_QUERY_REWRITE_ENABLED",
+        "RAG_RERANK_ENABLED",
     )
     with app.app_context():
         snapshot = {k: app.config.get(k) for k in watched}

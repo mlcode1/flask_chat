@@ -11,6 +11,7 @@ from app.models import db, CodeRepository, IndexedFile
 from app.services.code_index_builder import build_index, delete_index
 from app.services.security_service import require_api_key
 from app.services.auth_service import get_current_user
+from app.utils import is_valid_repo_name
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +70,14 @@ def create_repo():
 
     if not name:
         return jsonify({'status': 'error', 'message': '仓库名称不能为空'}), 400
+
+    # 仓库名会被拼进向量表名（data_code_summaries_{name} / data_code_chunks_{name}），
+    # 表名位置无法参数化，必须用字符集白名单挡住 SQL 注入。
+    if not is_valid_repo_name(name):
+        return jsonify({
+            'status': 'error',
+            'message': '仓库名称只能包含字母、数字、下划线、连字符，长度 1-64'
+        }), 400
 
     if not path:
         return jsonify({'status': 'error', 'message': '仓库路径不能为空'}), 400

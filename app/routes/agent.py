@@ -26,7 +26,11 @@ def run_agent():
         return jsonify({'error': 'task is required'}), 400
     
     agent = AgentWorkflow(model=model, max_steps=max_steps)
-    result = agent.run(task, context)
+    # 必须传 user_id：工具层靠它做代码库归属校验与文件路径白名单。
+    # 传 None 会让 search_code 跳过仓库权限校验，
+    # 任意已认证用户都能搜到别人索引的代码。
+    user = get_current_user()
+    result = agent.run(task, context, user_id=user.id if user else None)
     
     return jsonify({
         'success': result.success,

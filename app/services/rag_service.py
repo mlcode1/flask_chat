@@ -202,6 +202,19 @@ def _bm25_score(query_tokens, doc_idx, index):
 
 def _hybrid_search(query, top_k=None, user_id=None):
     """BM25 + 向量混合检索（优化版，含重试机制）"""
+    # ⚠️ 放在最前面：user_id 缺失时 fail-closed 直接返回，
+    # 既避免跨用户数据泄露，也避免为注定失败的请求白跑一次 embedding
+    # （embedding 是外部调用，Ollama 冷启动时还要重试最多 2 次）。
+    #
+    # 原来的写法是 `if user_id is not None: filter(...)`，即 user_id 为 None 时
+    # **不加任何过滤**，等于跨全部用户的文档做向量检索。而 user_id 为 None 的
+    # 路径真实存在：/api/documents/search 未登录、WebSocket 匿名连接
+    # （handle_connect 允许匿名，_connected_users.get(sid) 返回 None）。
+    # 与 code_index_service.list_indexed_repos 的处理保持一致（无 user_id 即返回空）。
+    if user_id is None:
+        logger.warning("拒绝无归属的向量检索：user_id 为空（可能导致跨用户数据泄露）")
+        return []
+
     if top_k is None:
         top_k = current_app.config["RAG_TOP_K"]
 
@@ -236,10 +249,8 @@ def _hybrid_search(query, top_k=None, user_id=None):
         Document.filename,
         DocumentChunk.embedding.cosine_distance(query_embedding).label('distance')
     ).join(Document, DocumentChunk.document_id == Document.id)
-    
-    # 如果提供了 user_id，只搜索该用户的文档
-    if user_id is not None:
-        query_obj = query_obj.filter(Document.user_id == user_id)
+
+    query_obj = query_obj.filter(Document.user_id == user_id)
     
     vector_results = (
         query_obj
@@ -423,8 +434,15 @@ def process_and_store(file_storage, user_id=None):
     
     Args:
         file_storage: 上传的文件对象
-        user_id: 用户ID，用于多用户隔离
+        user_id: 文档归属者ID，必填
+    
+    ⚠️ fail-closed：user_id 为空时拒绝。否则会创建出**任何人都看不见的孤儿文档**
+    （list_documents / search 现在都要求 user_id 非空）。抛 ValueError 与
+    "文件中没有提取到有效内容" 一致，调用方 routes/rag.py 会捕获并返回 400。
     """
+    if user_id is None:
+        raise ValueError("无法确定文档归属用户，请先登录")
+
     filename = file_storage.filename
     ext = filename.rsplit(".", 1)[1].lower()
     file_size = file_storage.content_length or 0
@@ -463,12 +481,24 @@ def process_and_store(file_storage, user_id=None):
 @traceable(name="rag_search")
 def search(query, top_k=None, user_id=None):
     """搜索知识库（支持缓存 + 多查询 + 混合检索 + 重排序）"""
+    # ⚠️ fail-closed：user_id 缺失直接返回，且必须在缓存查询【之前】。
+    # 缓存查询先于 _hybrid_search 执行，若不在这里拦住，一个 user_id=None 的
+    # 请求仍可能命中其他真实用户写入的缓存、拿到别人的检索结果。
+    if user_id is None:
+        logger.warning("拒绝无归属的知识库检索：user_id 为空")
+        return []
+
     if top_k is None:
         top_k = current_app.config["RAG_TOP_K"]
 
+    # ⚠️ 缓存键必须含 user_id。原来只用 f"rag_{top_k}"，不含用户维度 →
+    # 两个用户搜同一 query 会命中同一条缓存（PoC 已验证：user_id=2 直接返回
+    # user_id=1 的结果，_hybrid_search 根本没被调用）。
+    cache_scope = f"rag_{top_k}_u{user_id}"
+
     # 0. 检查缓存（相同查询直接返回）
     if current_app.config.get("CACHE_ENABLED", True):
-        cached = cache_service_module.cache_service.get(query, f"rag_{top_k}")
+        cached = cache_service_module.cache_service.get(query, cache_scope)
         if cached is not None:
             logger.info(f"RAG cache hit: {query[:50]}")
             return cached
@@ -491,9 +521,9 @@ def search(query, top_k=None, user_id=None):
     # 4. 重排序（可选）
     final_results = _rerank_results(query, merged_results, top_k=top_k)
 
-    # 5. 存入缓存
+    # 5. 存入缓存（同 cache_scope，按用户隔离）
     if current_app.config.get("CACHE_ENABLED", True):
-        cache_service_module.cache_service.set(query, final_results, f"rag_{top_k}", ttl_hours=1)
+        cache_service_module.cache_service.set(query, final_results, cache_scope, ttl_hours=1)
 
     return final_results
 
@@ -503,14 +533,24 @@ def delete_document(doc_id, user_id=None):
     
     Args:
         doc_id: 文档ID
-        user_id: 用户ID，用于权限验证（如果提供，只能删除自己的文档）
+        user_id: 文档归属者ID，必填
+    
+    ⚠️ fail-closed：原写法 `if user_id is not None and doc.user_id != user_id`
+    在 user_id 为 None 时会**跳过归属校验直接删除**——未登录请求可删任何人的文档。
+    RAG 没有"公共文档"概念（documents.user_id 为 NULL 只是历史遗留），
+    因此这里要求必须有归属者，且必须匹配。
     """
+    if user_id is None:
+        logger.warning(f"拒绝无归属的删除请求: doc_id={doc_id}")
+        return False
+
     doc = db.session.get(Document, doc_id)
     if not doc:
         return False
     
-    # 如果指定了 user_id，验证文档归属
-    if user_id is not None and doc.user_id != user_id:
+    # 验证文档归属（user_id 已确保非空）
+    if doc.user_id != user_id:
+        logger.warning(f"用户 {user_id} 试图删除不属于自己的文档 {doc_id}")
         return False
     
     db.session.delete(doc)
@@ -522,15 +562,18 @@ def list_documents(user_id=None):
     """列出文档
     
     Args:
-        user_id: 用户ID，如果提供则只返回该用户的文档；如果为 None 则返回所有文档
+        user_id: 用户ID，必填
     
     Returns:
-        文档列表
+        该用户的文档列表；user_id 为空时返回空列表
+    
+    ⚠️ fail-closed：原写法在 user_id 为 None 时返回**全部用户**的文档。
     """
-    if user_id is not None:
-        docs = Document.query.filter_by(user_id=user_id).order_by(Document.created_at.desc()).all()
-    else:
-        docs = Document.query.order_by(Document.created_at.desc()).all()
+    if user_id is None:
+        logger.warning("拒绝无归属的文档列表请求：user_id 为空")
+        return []
+
+    docs = Document.query.filter_by(user_id=user_id).order_by(Document.created_at.desc()).all()
     
     return [
         {
