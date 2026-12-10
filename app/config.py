@@ -35,6 +35,13 @@ class Config:
     RAG_HYBRID_ENABLED = os.getenv("RAG_HYBRID_ENABLED", "true").lower() == "true"
     RAG_BM25_WEIGHT = float(os.getenv("RAG_BM25_WEIGHT", "0.3"))
     RAG_VECTOR_WEIGHT = float(os.getenv("RAG_VECTOR_WEIGHT", "0.7"))
+    # RRF（Reciprocal Rank Fusion）平滑常数，经典取值 60。
+    # 越大则头部名次优势越弱、两路分歧时越"民主"；越小越接近赢者通吃。
+    RAG_RRF_K = int(os.getenv("RAG_RRF_K", "60"))
+    # BM25 全量倒排索引的语料上限（chunk 数）。超过则本次跳过词法召回、
+    # 退化为纯向量：建索引是纯 CPU 密集，eventlet greenlet 没有让出点，
+    # 语料过大时会把 hub 饿死、拖住整个进程的 WebSocket。0 = 不限制。
+    RAG_BM25_MAX_CHUNKS = int(os.getenv("RAG_BM25_MAX_CHUNKS", "20000"))
     RAG_QUERY_REWRITE_ENABLED = os.getenv("RAG_QUERY_REWRITE_ENABLED", "false").lower() == "true"
     RAG_RERANK_ENABLED = os.getenv("RAG_RERANK_ENABLED", "false").lower() == "true"
 

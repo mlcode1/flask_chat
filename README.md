@@ -30,7 +30,7 @@ Flask Chat 是一个基于 Flask 构建的 AI 智能对话应用，支持多用�
 - **工具调用中断** — 工具执行过程中检测中断信号，执行完当前工具后跳过后续工具调用，避免长时间阻塞
 - **多模态图片理解** — 支持按钮上传、Ctrl+V 粘贴、拖拽三种方式添加图片，随消息发送给模型；聊天气泡内渲染缩略图，点击查看大图
 - **工具开关控制** — 知识库查询和代码库查询工具可通过页面顶部开关实时启用/禁用，无需重启服务
-- **RAG 知识检索** — 上传文档后，AI 可通过工具调用自动检索知识库回答问题；向量召回（pgvector 余弦相似度）+ BM25 重排的混合检索（BM25 索引缓存，避免重复构建）、多查询重写、结果重排序
+- **RAG 知识检索** — 上传文档后，AI 可通过工具调用自动检索知识库回答问题；向量召回（pgvector 余弦相似度）与 BM25 词法召回双路独立检索，再用 RRF（Reciprocal Rank Fusion）按名次融合、多查询重写、结果重排序
 - **代码库索引管理** — 通过 Web UI 管理代码仓库配置（名称 + 本地路径），支持全量构建与增量构建（基于 SHA256 内容哈希比对，识别新增/修改/删除文件），构建过程 WebSocket 实时进度推送，支持取消任务；AI 在对话中通过 `search_code` 工具自动检索相关代码片段
 - **本地模型支持** — 通过 Ollama 可直接使用本地部署的大语言模型和 Embedding 模型，无需任何云服务；Embedding 也可接入第三方服务
 - **多轮记忆与上下文压缩** — 三层记忆（短期消息 / 结构化摘要 / 长期记忆 JSON），跨轮次保留关键信息；对话过长时自动压缩历史消息；摘要自身超长时触发二次压缩，防止无限膨胀
@@ -58,7 +58,7 @@ Flask Chat 是一个基于 Flask 构建的 AI 智能对话应用，支持多用�
 | 缓存 | 内存缓存 / Redis（双模式，可切换） |
 | LLM 接口 | OpenAI SDK（兼容任意 OpenAI 协议服务，实际接火山引擎网关） |
 | Embedding 模型 | Ollama（qwen3-embedding:8b，4096 维）或第三方 Embedding 服务 |
-| 向量检索 | pgvector（余弦相似度召回 + BM25 重排的混合检索） |
+| 向量检索 | pgvector 余弦召回 + BM25 词法召回，RRF 融合 |
 | RAG / 代码索引构建 | LlamaIndex + CodeSplitter（tree-sitter）+ PGVectorStore |
 | 文件解析 | pypdf、python-docx |
 | 工具扩展 | MCP SDK 2.x（stdio/SSE）+ 自研 Skill 插件（importlib 热加载） |
@@ -115,7 +115,7 @@ flask_chat/
     │   ├── ai_service.py             # AI 服务（流式输出 + 工具调用循环 + 模型降级 + 中断检查）
     │   ├── auth_service.py           # JWT 认证服务（Token 生成/验证/登录/注册）
     │   ├── context_service.py        # 上下文管理（窗口裁剪 + 压缩 + 长期记忆 + system_prompt + MCP 工具注入）
-    │   ├── rag_service.py            # RAG 服务（解析/分块/嵌入/存储/混合检索/BM25缓存）
+    │   ├── rag_service.py            # RAG 服务（解析/分块/嵌入/存储/双路召回 + RRF 融合/BM25缓存）
     │   ├── verifier_service.py       # 结果验证服务（独立 Agent 验证）
     │   ├── tool_service.py           # 工具定义与执行（内置 + Skill + MCP 统一分发，超时/熔断/权限校验）
     │   ├── cache_service.py          # 响应缓存（内存/Redis 双模式）
@@ -241,9 +241,11 @@ cp .env.example .env
 | `CHUNK_SIZE` | 文档分块大小（字符数） | `500` |
 | `CHUNK_OVERLAP` | 分块重叠大小 | `50` |
 | `RAG_TOP_K` | 检索返回的文档块数量 | `5` |
-| `RAG_HYBRID_ENABLED` | 是否启用 BM25 + 向量混合检索 | `true` |
-| `RAG_BM25_WEIGHT` | 混合检索中 BM25 权重 | `0.3` |
-| `RAG_VECTOR_WEIGHT` | 混合检索中向量权重 | `0.7` |
+| `RAG_HYBRID_ENABLED` | 是否启用向量 + BM25 双路混合检索（关闭则仅用向量） | `true` |
+| `RAG_BM25_WEIGHT` | RRF 融合中 BM25 一路的权重 | `0.3` |
+| `RAG_VECTOR_WEIGHT` | RRF 融合中向量一路的权重 | `0.7` |
+| `RAG_RRF_K` | RRF 平滑常数（越大头部名次优势越弱） | `60` |
+| `RAG_BM25_MAX_CHUNKS` | BM25 全量索引的语料上限，超过则跳过词法召回退化为纯向量（`0` = 不限制） | `20000` |
 | `RAG_QUERY_REWRITE_ENABLED` | 是否启用多查询重写 | `false` |
 | `RAG_RERANK_ENABLED` | 是否启用结果重排序 | `false` |
 | `CODE_EXEC_ENABLED` | 是否启用代码执行工具 | `true` |
@@ -741,7 +743,7 @@ Flask Chat is an AI-powered chat application built with Flask. It supports multi
 - **Message Queueing** — Keep sending messages while the AI is replying; queued messages appear as cards above the input box with edit (recall into input) and cancel actions, and are dispatched automatically in order
 - **Message Edit & Delete** — Hover a user message to edit (regenerates the AI reply) or delete (removes that message and everything after it)
 - **Multimodal Image Understanding** — Upload via button, Ctrl+V paste, or drag-and-drop; thumbnails render in chat bubbles with click-to-enlarge
-- **RAG Knowledge Base** — Upload documents, AI auto-searches the knowledge base; hybrid retrieval (pgvector cosine recall + BM25 reranking with cached inverted index), optional multi-query rewriting and LLM reranking
+- **RAG Knowledge Base** — Upload documents, AI auto-searches the knowledge base; dual-channel retrieval (pgvector cosine recall + BM25 lexical recall) fused by RRF, optional multi-query rewriting and LLM reranking
 - **Code Index Management** — Manage code repositories via Web UI; full and incremental indexing (SHA256 content-hash diffing detects added/modified/deleted files) with WebSocket real-time progress and task cancellation
 - **Local Model Support** — Run both LLM and Embedding models locally via Ollama
 - **Multi-turn Memory & Context Compression** — Three-tier memory (recent messages / structured summary / long-term memory JSON); automatic compression when the context exceeds 70% of the budget, with secondary compression to keep the summary itself from growing unbounded
@@ -764,7 +766,7 @@ Flask Chat is an AI-powered chat application built with Flask. It supports multi
 | Cache | In-memory / Redis (dual-mode, switchable) |
 | LLM Interface | OpenAI SDK (any OpenAI-protocol service; currently a Volcengine gateway) |
 | Embedding Model | Ollama (qwen3-embedding:8b, 4096-dim) or third-party embedding service |
-| Vector Search | pgvector (cosine recall + BM25 reranking) |
+| Vector Search | pgvector (cosine recall + BM25 lexical recall, RRF fusion) |
 | RAG / Code Index | LlamaIndex + CodeSplitter (tree-sitter) + PGVectorStore |
 | File Parsing | pypdf, python-docx |
 | Tool Extension | MCP SDK 2.x (stdio/SSE) + in-house Skill plugins (importlib hot-reload) |

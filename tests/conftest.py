@@ -143,6 +143,17 @@ def _restore_global_config(app):
         "RAG_TOP_K",
         "RAG_QUERY_REWRITE_ENABLED",
         "RAG_RERANK_ENABLED",
+        # 混合检索（向量 + BM25 双路召回，RRF 融合）的调参：
+        # test_rag_hybrid_rrf.py 会临时改 RAG_RRF_K / 两路权重 /
+        # RAG_BM25_MAX_CHUNKS（验证语料超限降级）/ RAG_HYBRID_ENABLED。
+        # ⚠️ 不还原会泄漏到后续用例 —— 例如为测降级把
+        #    RAG_BM25_MAX_CHUNKS 设成 1，泄漏后别的用例就静默失去词法通道，
+        #    "BM25 应召回该 chunk"的断言莫名失败，且失败点离真因隔好几个测试。
+        "RAG_HYBRID_ENABLED",
+        "RAG_RRF_K",
+        "RAG_BM25_MAX_CHUNKS",
+        "RAG_BM25_WEIGHT",
+        "RAG_VECTOR_WEIGHT",
     )
     with app.app_context():
         snapshot = {k: app.config.get(k) for k in watched}
