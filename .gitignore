@@ -7,3 +7,4 @@ venv/
 .workbuddy/
 migrations/
 docs/
+scripts/

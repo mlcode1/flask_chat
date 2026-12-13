@@ -105,6 +105,16 @@ class Config:
     RETRY_DELAY_SECONDS = int(os.getenv("RETRY_DELAY_SECONDS", "2"))
     FALLBACK_MODEL = os.getenv("FALLBACK_MODEL", "")
 
+    # 生成任务的断连宽限期（秒）。用户关掉浏览器 / 断网后，等这么久仍未重连，
+    # 就停掉他名下还在跑的生成任务 —— 没人看的回复继续烧 token 毫无意义。
+    #
+    # ⚠️ 不能设成 0 来「断连立刻停」：前端 reconnectionAttempts=5 /
+    #    reconnectionDelay=1000，刷新页面和网络抖动都会短暂断开，立刻停会误杀。
+    #    <= 0 表示**完全关闭**该机制（断连后生成照常跑到底），不是「立即停」。
+    GENERATION_DISCONNECT_GRACE_SECONDS = float(
+        os.getenv("GENERATION_DISCONNECT_GRACE_SECONDS", "30")
+    )
+
     # LangSmith
     LANGCHAIN_TRACING_V2 = os.getenv("LANGCHAIN_TRACING_V2", "false")
     LANGCHAIN_PROJECT = os.getenv("LANGCHAIN_PROJECT", "flask_chat")

@@ -127,6 +127,8 @@ class AIService:
         total_output_tokens = 0
         total_cached_tokens = 0  # 缓存命中的token数
         tool_rounds = 0          # 工具调用轮次计数，防止死循环
+        # 用户拒绝过危险工具 → 之后撤掉工具，不再给模型降级换工具的机会
+        user_denied = False
 
         while True:
             if stop_event and stop_event.is_set():
@@ -137,20 +139,44 @@ class AIService:
 
             has_tool_calls = False
 
-            # 达到最大轮次后撤掉工具，强制模型基于已有信息直接作答
-            if tool_rounds >= MAX_TOOL_ROUNDS:
-                logger.warning(
-                    f"工具调用已达最大轮次 {MAX_TOOL_ROUNDS}，撤掉工具强制模型直接作答"
-                )
+            # 撤掉工具强制模型收尾作答的两种情形：① 达到轮次上限；② 用户拒绝过危险工具。
+            # 两者用同一招：tools=None + 注入 system 收尾提示。
+            #
+            # ⚠️ 这里刻意**不**用「提示只注入一次」的标志位守卫：那是死代码。
+            #    下面的兜底拦截保证「撤工具后模型仍要调工具 → 立刻 break」，
+            #    所以收尾提示注入之后循环必然终止，不存在第二次注入的路径。
+            #    （实测：拒绝后 API 调用恰好 2 次——第 1 次带工具、第 2 次 tools=None
+            #    拿到纯文本就 break；若第 2 次仍要调工具则被兜底拦截 break。）
+            hit_round_cap = tool_rounds >= MAX_TOOL_ROUNDS
+            if hit_round_cap or user_denied:
                 tools = None
-                messages = list(messages) + [{
-                    "role": "system",
-                    "content": (
+                if user_denied:
+                    # ⚠️ 用户拒绝 ≠「这个工具不行，换一个」。
+                    #    若此处只是 continue 而不撤工具，那条拒绝错误串就只是普通的
+                    #    tool result，模型会合理地理解成「换条路再试」——于是每一次
+                    #    人工拒绝都自动变成一次降级邀请。实测：拒绝 run_shell 后，
+                    #    模型改用 list_dir（不在 DANGEROUS_TOOLS，不弹确认）拿到了
+                    #    目录清单，等于绕过了人工确认这道关。
+                    #    所以必须在这里关掉工具，把「拒绝」变成终止而不是改道。
+                    logger.info("用户拒绝了危险工具调用，撤掉工具并强制收尾作答")
+                    hint = (
+                        "用户已明确拒绝本次工具调用，所有工具均已对你关闭。"
+                        "禁止尝试用其他工具、其他参数或其他途径达成同一目的——"
+                        "用户拒绝的是这件事本身，不只是某一个工具。"
+                        "请基于已经获取到的信息直接作答；"
+                        "如果已有信息不足以回答，就明确告知用户：因其拒绝了必要的操作，"
+                        "本次无法完成该请求，并说明还需要哪些授权。不要编造未获取的内容。"
+                    )
+                else:
+                    logger.warning(
+                        f"工具调用已达最大轮次 {MAX_TOOL_ROUNDS}，撤掉工具强制模型直接作答"
+                    )
+                    hint = (
                         "你已达到本次对话的工具调用次数上限，不能再调用任何工具。"
                         "请基于已获取的信息直接给出最终回答；"
                         "如果信息不足以完整回答，请明确说明哪些部分无法确认。"
                     )
-                }]
+                messages = list(messages) + [{"role": "system", "content": hint}]
             else:
                 tools = get_tools(user_id)
             
@@ -232,12 +258,26 @@ class AIService:
 
             # 兜底保护：已撤掉工具却仍收到 tool_calls（部分模型不遵守 tools=None）。
             # 必须在执行前拦截，否则危险工具（如 run_shell）会被实际执行。
-            if tool_rounds >= MAX_TOOL_ROUNDS:
+            # ⚠️ 这里必须连 user_denied 一起判：用户拒绝后同样撤了工具，
+            #    若只判轮次上限，不守规矩的模型仍可能在拒绝后执行危险工具。
+            if tool_rounds >= MAX_TOOL_ROUNDS or user_denied:
                 logger.error(
-                    f"工具调用轮次已达上限 {MAX_TOOL_ROUNDS} 但模型仍返回 tool_calls，"
-                    f"拒绝执行并终止循环"
+                    f"工具已撤下（轮次上限={MAX_TOOL_ROUNDS}，用户拒绝={user_denied}）"
+                    f"但模型仍返回 tool_calls，拒绝执行并终止循环"
                 )
-                yield "\n\n> ⚠️ 已达工具调用次数上限，本次回答基于已获取的信息生成。"
+                notice = (
+                    "\n\n> ⚠️ 你已拒绝该操作，本次回答仅基于已获取的信息生成，"
+                    "未再调用任何其他工具。"
+                    if user_denied else
+                    "\n\n> ⚠️ 已达工具调用次数上限，本次回答基于已获取的信息生成。"
+                )
+                # ⚠️ 必须走 on_chunk，否则这段提示不会累积进 full_content：
+                #    它会显示在前端却不落库，用户刷新页面后提示凭空消失
+                #    （轮次上限那条此前就有这个 bug）。
+                full_content += notice
+                if on_chunk:
+                    on_chunk(notice)
+                yield notice
                 break
 
             tool_calls_list = list(tool_calls_accumulator.values())
@@ -300,8 +340,20 @@ class AIService:
                     confirm_data = _pending_tool_confirmations.pop(confirm_id, None)
                     
                     if not confirmed or not (confirm_data and confirm_data.get("approved")):
-                        # 用户拒绝或超时
-                        result = json.dumps({"error": "用户拒绝执行此操作"})
+                        # 用户拒绝或超时。
+                        # ⚠️ 不能在这里 break/return —— 同一批 tool_calls 里的其余
+                        #    调用还没有 tool 消息，OpenAI 协议要求 assistant.tool_calls
+                        #    与 tool 消息一一对应，缺一即 400。所以先标 user_denied，
+                        #    给本批剩余调用全部补上拒绝结果，下一轮再撤工具收尾。
+                        user_denied = True
+                        result = json.dumps({
+                            "error": "用户拒绝执行此操作",
+                            "policy_denied": True,
+                            "instruction": (
+                                "用户拒绝的是这件事本身，不是这一个工具。"
+                                "请不要再尝试用其他工具或其他参数达成同一目的。"
+                            ),
+                        }, ensure_ascii=False)
                         messages.append({
                             "role": "tool",
                             "tool_call_id": tc["id"],

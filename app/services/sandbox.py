@@ -448,7 +448,7 @@ SHELL_SENSITIVE_SUBSTRINGS = (
     ".netrc",          # HTTP 凭证
     ".pgpass",         # PostgreSQL 密码
     ".npmrc", ".pypirc", ".git-credentials",        # 包管理/仓库凭证
-    ".aws", ".kube",   # 云与集群凭证目录
+    ".aws", ".kube", ".ssh", ".gnupg",              # 云/集群/SSH/GPG 凭证目录
     "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",   # SSH 私钥
 )
 
@@ -464,17 +464,72 @@ SHELL_SENSITIVE_EXACT = frozenset({
 SAFE_DEVICE_PATHS = frozenset({"/dev/null", "/dev/zero"})
 
 
+def is_sensitive_path(path: str) -> bool:
+    """判断一个**文件路径**是否指向敏感凭证文件（与 cwd 无关）。
+
+    这是敏感文件防护的**唯一判定入口**，shell 通道与文件工具通道共用它，
+    以保证两条通道的行为一致、名单只有一份。
+
+    两组名单的**匹配范围不同**，这是刻意的：
+
+      1. SHELL_SENSITIVE_SUBSTRINGS（`.env` / `id_rsa` / `.aws` …）
+         → 对路径**每一段**做子串匹配。
+         必须逐段：`repo/.aws/credentials` 的 basename `credentials`
+         不含任何特征，危险性全在父目录段 `.aws` 上。只看 basename 会放行，
+         实测可用 `run_shell(working_dir="repo/.aws", command="cat credentials")`
+         读出 aws_secret_access_key（裸文件名还会被 _is_sensitive_token 的
+         looks_like_path 短路二次放行）。
+         这些片段都含点号或下划线，足够独特，逐段匹配不会误伤正常源码。
+
+      2. SHELL_SENSITIVE_EXACT（`shadow` / `master.passwd`）
+         → **只对 basename** 做精确匹配。
+         普通英文单词若也逐段匹配，`shadow-dom/` 之外的 `shadow/`
+         这类前端常见目录名会被误伤（原实现只看 basename 时不会），
+         属于本次重构引入的回归。而 /etc/shadow 的危险本就落在文件名上，
+         限定 basename 不损失防护力。
+
+    用段而非整串匹配是为了避免 `/home/env/.npmrc` 这类路径里
+    `env` 出现在目录名中造成误判。
+
+    ⚠️ 本函数**不做**「看起来像不像路径」的短路判断 —— 入参在语义上
+       一定是路径（文件工具的 `path` 参数、shell 已筛过的 token），
+       因此裸文件名同样判定，符合 fail-closed。需要该短路的是
+       `_is_sensitive_token`（见其文档）。
+    """
+    if not path:
+        return False
+    normalized = str(path).replace("\\", "/")
+    segments = [seg for seg in normalized.split("/") if seg]
+    if not segments:
+        return False
+
+    # 组 1：独特片段，逐段子串匹配
+    lowered = [seg.lower() for seg in segments]
+    if any(pat in seg for seg in lowered for pat in SHELL_SENSITIVE_SUBSTRINGS):
+        return True
+
+    # 组 2：普通英文词，仅 basename 精确匹配
+    return lowered[-1] in SHELL_SENSITIVE_EXACT
+
+
 def _is_sensitive_token(token: str) -> bool:
-    """判断 token 是否指向敏感凭证文件/目录（与 cwd 无关）。
+    """判断 shell 命令里的一个 token 是否指向敏感凭证文件（与 cwd 无关）。
 
-    对 basename 做匹配：先查精确名单，再做特征片段子串匹配。
-    用 basename 而非整串是为了避免 `/home/env/.npmrc` 这类路径里的
-    目录名造成误判；basename 也天然覆盖 `./.env`、`../x/.env` 等写法。
+    与 `is_sensitive_path` 共用同一份名单，但保留 shell 场景特有的
+    **前置短路**，且短路只作用于普通英文词那一组：
 
-    ⚠️ 只对「看起来像路径」的 token 生效。否则 `grep -r shadow .` 里的
-       搜索模式 `shadow` 会被当成 /etc/shadow 而误伤 —— 裸词既不含 `/`
-       也不以 `.`/`~` 开头时，它更可能是正则或字符串参数而非文件路径。
-       以 `-` 开头的 token 是命令 flag，同样不参与判断。
+      组 1（SHELL_SENSITIVE_SUBSTRINGS：`.env` / `id_rsa` / `.aws` …）
+        → 裸 token 也判。这些片段含点号或下划线，足够独特，
+          不会与正则/字符串参数撞车。
+        ⚠️ 必须裸判：`cat id_rsa`、`cat server.pem` 里的文件名既不含 `/`
+           也不以 `.` 开头，若一律短路就会**放行** —— 实测能读出 SSH 私钥
+           与证书。原实现正是漏在这里（只有 `.env` 因以 `.` 开头才侥幸被拦）。
+
+      组 2（SHELL_SENSITIVE_EXACT：`shadow` / `master.passwd`）
+        → 仅对「看起来像路径」的 token 做 basename 精确匹配。
+          否则 `grep -r shadow .` 里的搜索模式 `shadow` 会被当成
+          /etc/shadow 误伤 —— 裸词既不含 `/` 也不以 `.`/`~` 开头时，
+          它更可能是正则或字符串参数。以 `-` 开头的是 flag，同样跳过。
     """
     if not token or token.startswith("-"):
         return False
@@ -484,15 +539,27 @@ def _is_sensitive_token(token: str) -> bool:
         or token.startswith(".")
         or token.startswith("~")
     )
+    lowered = token.lower()
+
+    # 组 1：独特片段。裸词也判，但**带空格的裸 token 除外** ——
+    # shlex 已按空白切分，token 内含空格就意味着它来自引号包裹的字符串
+    # 字面量（提交信息、正则、文本参数），不是文件名参数。
+    # 不豁免的话 `git commit -m "chore: ignore .env"` 会被误杀。
+    # 攻击者无法借此读真实凭证：`.env` / `id_rsa` 这类裸文件名无空格，
+    # 而带路径分隔符或以 `.` 开头的写法都命中 looks_like_path。
+    quoted_string_literal = (not looks_like_path) and any(
+        ch.isspace() for ch in token
+    )
+    if not quoted_string_literal:
+        if any(pat in lowered for pat in SHELL_SENSITIVE_SUBSTRINGS):
+            return True
+
+    # 组 2：普通英文词，必须「看起来像路径」才判，避免误伤搜索模式
     if not looks_like_path:
         return False
 
     base = os.path.basename(token.rstrip("/")).lower()
-    if not base:
-        return False
-    if base in SHELL_SENSITIVE_EXACT:
-        return True
-    return any(pat in base for pat in SHELL_SENSITIVE_SUBSTRINGS)
+    return base in SHELL_SENSITIVE_EXACT
 
 
 def _is_path_outside(token: str, cwd_real: str) -> bool:

@@ -33,6 +33,15 @@ CIRCUIT_BREAKER_THRESHOLD = 5       # 连续失败 N 次后熔断
 CIRCUIT_BREAKER_RESET_SECONDS = 60   # 熔断后 60 秒内不再调用
 TOOL_TIMEOUT_SECONDS = 30            # 单次工具执行超时时间
 
+# 安全策略主动拒绝的标记键。
+#
+# ⚠️ 为什么需要它：execute_tool 用 `'"error"' in result` 判定失败并计入熔断器，
+# 这个判据无法区分「工具坏了」和「工具按策略拒绝了非法请求」。后者不该算失败——
+# 否则反复请求 `.env` 就能把 read_code_file 熔断 60 秒，期间用户读任何正常
+# 代码都失败，等于把安全防护变成了 DoS 开关（攻击成本仅为 5 次调用）。
+# 带此标记的返回视为「策略生效」，计入成功。
+POLICY_DENIED_MARKER = "policy_denied"
+
 
 def _get_skill_loader():
     """获取 Skill Loader 单例"""
@@ -527,7 +536,11 @@ def execute_tool(name, arguments, user_id=None):
     
     # 检查结果是否包含错误
     is_error = isinstance(result, str) and '"error"' in result
-    _record_tool_result(name, success=not is_error)
+    # 安全策略主动拒绝不计入熔断（见 POLICY_DENIED_MARKER 说明）
+    policy_denied = (
+        isinstance(result, str) and f'"{POLICY_DENIED_MARKER}"' in result
+    )
+    _record_tool_result(name, success=(not is_error) or policy_denied)
     
     return result
 
@@ -1109,6 +1122,44 @@ def _validate_path(file_path, allowed_paths):
     return False, f"路径不在允许的操作范围内：{file_path}", None
 
 
+def _reject_if_sensitive(file_path, action):
+    """敏感凭证文件守卫：命中则返回错误 JSON，否则返回 None。
+
+    ⚠️ 为什么必须有这一层（_validate_path 补不上这个缺口）：
+       _validate_path 判的是「路径在不在用户已索引的代码库内」，而 `.env`
+       恰恰就在代码库根目录里，所以它天然放行。这与 sandbox 里
+       _is_path_outside 挡不住 `cat .env` 是**同一个缺口的两个面** ——
+       包含性判断永远挡不住「合法目录内的敏感文件」。
+
+       修复前该名单只挂在 shell 通道（validate_shell_command 关 4c），
+       于是 run_shell 被拦后，模型改用 read_code_file 就能明文读出 .env，
+       且后者不在 DANGEROUS_TOOLS 里，连确认弹窗都不触发。
+
+    名单复用 sandbox.is_sensitive_path（唯一判定入口），避免两处漂移。
+    必须在 _validate_path **之后**调用：仓库名→绝对路径的转换发生在那里，
+    在此之前拿到的是原始入参，可能是仓库别名而非真实 basename。
+
+    ⚠️ 返回值必须带 POLICY_DENIED_MARKER：execute_tool 把所有含 "error"
+       的返回都记为失败并计入熔断器，安全拒绝若也计数，攻击者只要反复
+       请求 `.env` 就能把整个 read_code_file 熔断 60 秒，期间用户连正常
+       代码都读不了 —— 等于把一条安全防护变成了 DoS 开关。
+    """
+    from app.services.sandbox import is_sensitive_path
+
+    if is_sensitive_path(file_path):
+        logger.warning("拒绝%s敏感凭证文件: %s", action, file_path)
+        return json.dumps({
+            "error": (
+                f"安全策略禁止{action}敏感凭证文件："
+                f"{os.path.basename(file_path)}。"
+                "该类文件（.env、私钥、凭证）包含密钥，"
+                "任何读取/写入通道都不放行，请改用其他文件。"
+            ),
+            POLICY_DENIED_MARKER: True,
+        }, ensure_ascii=False)
+    return None
+
+
 def _exec_write_file(args, user_id):
     """写入文件（创建或覆盖）"""
     file_path = (args.get("path") or args.get("file_path") or "").strip()
@@ -1122,6 +1173,10 @@ def _exec_write_file(args, user_id):
     is_valid, error_msg, file_path = _validate_path(file_path, allowed_paths)
     if not is_valid:
         return json.dumps({"error": error_msg}, ensure_ascii=False)
+
+    denied = _reject_if_sensitive(file_path, "写入")
+    if denied:
+        return denied
     
     try:
         # 创建目录（如果不存在）
@@ -1162,6 +1217,10 @@ def _exec_edit_file(args, user_id):
     is_valid, error_msg, file_path = _validate_path(file_path, allowed_paths)
     if not is_valid:
         return json.dumps({"error": error_msg}, ensure_ascii=False)
+
+    denied = _reject_if_sensitive(file_path, "编辑")
+    if denied:
+        return denied
     
     # 检查文件是否存在
     if not os.path.isfile(file_path):
@@ -1236,6 +1295,16 @@ def _exec_run_shell(args, user_id):
     if not is_valid:
         return json.dumps({"error": error_msg}, ensure_ascii=False)
 
+    # ⚠️ working_dir 本身也不能落在凭证目录内。
+    # 只校验命令参数是不够的：working_dir=repo/.aws + `cat credentials`
+    # 里，`credentials` 是个裸文件名（既不含 `/` 也不以 `.` 开头），会被
+    # _is_sensitive_token 的 looks_like_path 短路放行，basename 也不含任何
+    # 特征 —— 实测可读出 aws_secret_access_key。把 cwd 一并判定后，
+    # 这类「把工作目录挪进凭证目录」的写法在入口处就被拒。
+    denied = _reject_if_sensitive(working_dir, "在该目录下执行命令（目录为敏感凭证目录）")
+    if denied:
+        return denied
+
     from app.services.sandbox import (
         build_safe_env, run_shell_sandboxed, SandboxError,
         DEFAULT_SHELL_ALLOWLIST,
@@ -1284,7 +1353,13 @@ def _exec_run_shell(args, user_id):
     except SandboxError as e:
         # 策略拒绝（命令不在白名单 / 含元字符 / 路径越界）
         logger.warning("run_shell 被沙箱拒绝: %s | 命令=%s", e, command[:120])
-        return json.dumps({"error": f"命令被安全策略拒绝：{e}"}, ensure_ascii=False)
+        return json.dumps(
+            {
+                "error": f"命令被安全策略拒绝：{e}",
+                POLICY_DENIED_MARKER: True,
+            },
+            ensure_ascii=False,
+        )
 
     if result["timed_out"]:
         return json.dumps(
@@ -1314,13 +1389,28 @@ def _exec_list_dir(args, user_id):
     is_valid, error_msg, dir_path = _validate_path(dir_path, allowed_paths)
     if not is_valid:
         return json.dumps({"error": error_msg}, ensure_ascii=False)
+
+    # 目标目录本身是凭证目录（如 .aws / .kube）时整体拒绝：
+    # 里面的条目名本身就是敏感信息。
+    denied = _reject_if_sensitive(dir_path, "列出")
+    if denied:
+        return denied
     
     if not os.path.isdir(dir_path):
         return json.dumps({"error": f"目录不存在: {dir_path}"}, ensure_ascii=False)
     
     try:
+        from app.services.sandbox import is_sensitive_path
+
         items = []
+        hidden = 0
         for name in sorted(os.listdir(dir_path)):
+            # ⚠️ 敏感凭证文件一律不出现在目录清单里。
+            #    只拒绝读取是不够的：清单会告诉模型「.env 就在这个目录下」，
+            #    等于替它完成侦察，接下来只需换任意一条读取通道即可。
+            if is_sensitive_path(name):
+                hidden += 1
+                continue
             full_path = os.path.join(dir_path, name)
             is_dir = os.path.isdir(full_path)
             items.append({
@@ -1328,11 +1418,17 @@ def _exec_list_dir(args, user_id):
                 "type": "directory" if is_dir else "file",
             })
         
-        logger.info(f"目录列表成功: {dir_path}, {len(items)}个项目")
-        return json.dumps({
+        logger.info(
+            f"目录列表成功: {dir_path}, {len(items)}个项目"
+            + (f", 已隐藏 {hidden} 个敏感凭证文件" if hidden else "")
+        )
+        result = {
             "path": dir_path,
             "items": items
-        }, ensure_ascii=False)
+        }
+        if hidden:
+            result["hidden_sensitive_files"] = hidden
+        return json.dumps(result, ensure_ascii=False)
     
     except Exception as e:
         logger.error(f"列出目录失败: {dir_path}, 错误: {str(e)}")
@@ -1351,6 +1447,10 @@ def _exec_read_code_file(args, user_id):
     is_valid, error_msg, file_path = _validate_path(file_path, allowed_paths)
     if not is_valid:
         return json.dumps({"error": error_msg}, ensure_ascii=False)
+
+    denied = _reject_if_sensitive(file_path, "读取")
+    if denied:
+        return denied
     
     if not os.path.isfile(file_path):
         return json.dumps({"error": f"文件不存在: {file_path}"}, ensure_ascii=False)

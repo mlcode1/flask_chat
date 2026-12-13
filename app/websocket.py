@@ -18,7 +18,7 @@ from app.middleware import get_disclaimer
 logger = logging.getLogger(__name__)
 
 # 全局存储正在进行的生成任务
-_active_generations = {}  # {message_id: {thread, content, stop_event, status}}
+_active_generations = {}  # {message_id: {thread, content, stop_event, status, room}}
 
 # 全局存储 WebSocket 连接的用户信息（sid -> user_id）
 _connected_users = {}
@@ -58,11 +58,40 @@ def register_handlers(socketio, app):
 
     @socketio.on('disconnect')
     def handle_disconnect():
-        """客户端断开连接（后台生成继续）"""
-        logger.info(f"WebSocket 客户端已断开: {request.sid}")
-        # 清理用户信息
-        with app.app_context():
-            _connected_users.pop(request.sid, None)
+        """客户端断开连接。
+
+        ⚠️ 不再无条件「后台生成继续」：用户关掉浏览器后还在烧 token 纯属浪费。
+        但也不能断连就立刻停 —— 前端配置是 reconnectionAttempts=5 /
+        reconnectionDelay=1000，网络抖动和刷新页面都会短暂断开，立刻停会误杀。
+
+        所以走**宽限期**：等 GENERATION_DISCONNECT_GRACE_SECONDS 秒，
+        若该用户仍无任何存活连接，才停掉他名下还在生成中的任务。
+
+        判定依据是「该用户还有没有连接」，**不是**「房间还有没有人」：
+        前端切换对话时会 emit('leave')（chat.js loadMessages），人还在线
+        但房间已空，按房间判会误杀正在跑的生成。
+        """
+        # ⚠️ 必须先把 sid / user_id 取成局部变量：后台 greenlet 里没有
+        #    request 上下文，访问 request.sid 会报错。
+        sid = request.sid
+        user_id = _connected_users.pop(sid, None)
+        logger.info(f"WebSocket 客户端已断开: {sid}, user_id={user_id}")
+
+        # 匿名用户（未登录）名下的生成任务无法归属，保持原行为不动。
+        if user_id is None:
+            return
+
+        # 用闭包里的 app 而非 current_app：与本模块其他 handler 一致，
+        # 且不依赖 flask_socketio 是否已 push app context。
+        grace = app.config.get("GENERATION_DISCONNECT_GRACE_SECONDS", 30)
+        if grace <= 0:
+            logger.info("GENERATION_DISCONNECT_GRACE_SECONDS<=0，断连后不停止后台生成")
+            return
+
+        from app import socketio as _socketio
+        _socketio.start_background_task(
+            _stop_orphaned_generations, app, user_id, grace
+        )
 
     @socketio.on('join')
     def handle_join(data):
@@ -201,7 +230,13 @@ def register_handlers(socketio, app):
             _active_generations[msg_id] = {
                 'content': '',
                 'stop_event': stop_event,
-                'status': 'generating'
+                'status': 'generating',
+                # room 用于断连宽限期检查：判断这个对话还有没有人在线
+                'room': room,
+                # user_id 用于断连时反查「这个用户有哪些在跑的生成任务」。
+                # 不能按 room 判：前端切换对话会 emit('leave')（chat.js loadMessages），
+                # 人还在线但房间空了，按房间判会误杀正在跑的生成。
+                'user_id': user_id,
             }
 
             logger.info(f"启动生成任务: message_id={msg_id}, conversation_id={conv_id}")
@@ -287,8 +322,89 @@ def _load_user_mcp_servers(app, user_id, username):
         logger.warning(f"用户 {username}(id={user_id}) 的 MCP 懒连接失败: {e}")
 
 
+def _stop_orphaned_generations(app, user_id, grace_seconds):
+    """断连宽限期检查：若该用户确实已全部离线，停掉他名下仍在生成中的任务。
+
+    设计要点（每一条都是踩过坑换来的）：
+
+    1. **幂等，不维护 timer 句柄**。这里只 sleep 然后判断，重连时不需要
+       「取消」任何东西 —— 用户回来后 `_connected_users` 里又有他的 sid，
+       检查自然落空。若改成「断连启定时器 + 重连取消定时器」，就要处理
+       取消与触发的竞态（定时器已开始执行时才收到重连）。
+
+    2. **判活要分两步：`_connected_users` 管归属，`is_connected` 管存活**。
+       `_connected_users` 是本模块自己维护的 sid→user_id，只有它知道「这个连接
+       是谁的」，但多标签页场景下「断开一个标签页」不等于「用户离线」，所以不能
+       只用它判活。socketio 的 `manager.is_connected(sid, '/')` 才是存活的权威
+       数据源（查的是 manager.rooms，并且把处于 pending_disconnect 的 sid 判为
+       False）。
+
+       ⚠️ 另外，**判定必须放在 sleep 之后，不能在 disconnect handler 里直接判**。
+       socketio 的 `_handle_disconnect` 顺序是：pre_disconnect（只把 sid 记进
+       pending_disconnect，不清房间）→ 触发 disconnect handler → 才 manager.disconnect。
+       也就是说 handler 执行的那一刻房间还没清理，「房间为空」永远不成立。
+       本函数靠 eventlet.sleep 让出 hub，等清理跑完再判。
+
+    3. **只停 status=='generating' 的任务**。已完成/已出错的记录在
+       _active_generations 里还会滞留 10 秒（cleanup 延迟），不能误碰。
+
+    4. **stop_event.set() 是唯一动作，不写数据库**。与 handle_stop_generation
+       保持同一约定：保存与事件通知统一由 generate_ai_response 线程收尾，
+       避免双重写入和双重事件。
+    """
+    import eventlet
+
+    eventlet.sleep(grace_seconds)
+
+    with app.app_context():
+        from app import socketio
+
+        manager = getattr(getattr(socketio, "server", None), "manager", None)
+        if manager is None:
+            logger.warning("无法获取 socketio manager，跳过孤儿生成任务清理")
+            return
+
+        # 该用户名下所有仍然存活的连接（多标签页 / 多设备）
+        alive_sids = [
+            sid for sid, uid in list(_connected_users.items())
+            if uid == user_id and manager.is_connected(sid, '/')
+        ]
+        if alive_sids:
+            logger.info(
+                f"用户 {user_id} 断连 {grace_seconds}s 后仍有 {len(alive_sids)} "
+                f"个存活连接（{alive_sids}），保留后台生成任务"
+            )
+            return
+
+        stopped = []
+        for msg_id, gen in list(_active_generations.items()):
+            if gen.get('user_id') != user_id:
+                continue
+            if gen.get('status') != 'generating':
+                continue
+            ev = gen.get('stop_event')
+            if ev is None or ev.is_set():
+                continue
+            ev.set()
+            stopped.append(msg_id)
+
+        if stopped:
+            logger.info(
+                f"用户 {user_id} 已离线超过 {grace_seconds}s，"
+                f"停止 {len(stopped)} 个后台生成任务以节省成本: {stopped}"
+            )
+        else:
+            logger.debug(
+                f"用户 {user_id} 已离线，但名下无进行中的生成任务"
+            )
+
 def generate_ai_response(app, conv_id, msg_id, user_content, model, image_urls, room, stop_event, user_id=None):
-    """后台生成 AI 回复（独立线程，前端断开不影响）"""
+    """后台生成 AI 回复（独立线程）。
+
+    ⚠️ 「前端断开不影响」已不再成立：断开超过宽限期会被
+    _stop_orphaned_generations 置 stop_event 终止（见 handle_disconnect）。
+    这是有意的成本取舍 —— 没人看的生成继续烧 token 毫无意义。
+    """
     with app.app_context():
         try:
             # 1. 构建上下文（根据模型自动计算上下文窗口）

@@ -154,6 +154,11 @@ def _restore_global_config(app):
         "RAG_BM25_MAX_CHUNKS",
         "RAG_BM25_WEIGHT",
         "RAG_VECTOR_WEIGHT",
+        # 断连宽限期：test_generation_lifecycle.py 会把它改成 0 / 负数 / 极小值
+        # 来验证「关闭机制」「立即停止」「宽限期内重连不停止」三种路径。
+        # ⚠️ 不还原会泄漏：某用例设成 0 关闭机制后，后续断言「超时应停止」
+        #    的用例会因为宽限期仍是 0 而行为漂移，且失败点离真因隔好几个测试。
+        "GENERATION_DISCONNECT_GRACE_SECONDS",
     )
     with app.app_context():
         snapshot = {k: app.config.get(k) for k in watched}
